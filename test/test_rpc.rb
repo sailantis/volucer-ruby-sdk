@@ -457,4 +457,61 @@ class RpcTest < Minitest::Test
     assert_includes error.message, 'could not be reached'
     refute error.unknown?, 'nothing was sent, so the call certainly did not happen'
   end
+
+  # The RPC half of the WebSocket namespace.
+  #
+  # A process with no worker slot reaches the same namespace a handler does. What is asserted is that it
+  # names what it reaches, because it has no connection of its own, and that it sends the same call a
+  # handler would: a registry cannot tell the two producers apart.
+  class WebSocketClientTest < Minitest::Test
+    # A plane that records the calls a client makes, which is what "what the application sent" means.
+    class Recorder
+      attr_reader :calls
+
+      def initialize(result = {})
+        @calls = []
+        @result = result
+      end
+
+      def call(name, params = {})
+        @calls << [name, params]
+        @result
+      end
+    end
+
+    def test_publish_names_the_channel_and_reports_the_count
+      plane = Recorder.new({ 'delivered' => 3, 'closed' => [9] })
+      answer = Volucer::WebSocketClient.new(plane).publish('lobby', 'news', except_: 7)
+
+      name, params = plane.calls.first
+      assert_equal 'websocket.publish', name
+      assert_equal 'lobby', params['channel']
+      assert_equal 7, params['except'], 'the sender can be skipped'
+      assert_equal 3, answer['delivered']
+      assert_equal [9], answer['closed'], 'and the count that could not keep up'
+    end
+
+    def test_a_directed_send_names_another_connection
+      plane = Recorder.new({})
+      Volucer::WebSocketClient.new(plane).send_to(42, "\x00\x01".b, true)
+
+      name, params = plane.calls.first
+      assert_equal 'websocket.send', name
+      assert_equal 42, params['connection']
+      assert_equal true, params['binary']
+      assert_equal Base64.strict_encode64("\x00\x01".b), params['data'],
+                   'the payload is base64, so bytes survive JSON'
+    end
+
+    def test_a_count_is_answered_and_a_channel_can_narrow_it
+      plane = Recorder.new({ 'connections' => 42, 'channels' => ['lobby'] })
+      client = Volucer::WebSocketClient.new(plane)
+
+      assert_equal 42, client.connections
+      assert_equal 42, client.connections('lobby')
+      assert_equal ['lobby'], client.channels
+      assert_equal({}, plane.calls[0][1])
+      assert_equal({ 'channel' => 'lobby' }, plane.calls[1][1])
+    end
+  end
 end

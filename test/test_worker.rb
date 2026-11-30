@@ -56,6 +56,29 @@ class Channel
     )
   end
 
+  # A REQUEST carrying a `websocket` field, which is what the server sends for one event.
+  #
+  # The body is the *message* ? that is the whole translation ? so an event without one sends no BODY
+  # frame.
+  def websocket(id, connection: 7, kind: 'message', binary: false, body: ''.b, headers: [],
+                uri: '/ws?room=7')
+    write(
+      Volucer::Frame.new(
+        Volucer::MessageType::REQUEST, id,
+        Volucer.json_bytes(
+          'method' => 'GET', 'uri' => uri, 'protocol' => 'HTTP/1.1',
+          'headers' => headers, 'remote_addr' => '',
+          'body_len' => body.bytesize, 'script_filename' => '/ws',
+          'https' => false,
+          'websocket' => { 'connection' => connection, 'kind' => kind, 'binary' => binary }
+        )
+      ).encode
+    )
+    return self if body.empty?
+
+    write(Volucer::Frame.new(Volucer::MessageType::BODY, id, body, Volucer::Flags::LAST).encode)
+  end
+
   # A REQUEST whose body has **no declared length**, terminated by `LAST`.
   #
   # This is what the server sends to a worker that advertised `stream_request_body`: the size is
@@ -466,6 +489,141 @@ class JobTest < Minitest::Test
     assert_equal 1, ack.length
     assert_equal 'requeue', ack.first['outcome']
     assert_includes ack.first['reason'], 'serves requests'
+  end
+end
+
+class WebSocketTest < Minitest::Test
+  # The event shape a Ruby block sees, and the calls its helpers make.
+
+  def run_event(channel, &handler)
+    worker_for(channel).tap do |worker|
+      worker.on_websocket(&handler) if handler
+      worker.run { |_request, _worker| Volucer::Response.text('a page') }
+    end
+    channel
+  end
+
+  def test_an_event_reaches_the_websocket_block_and_not_the_rack_one
+    # The whole seam: a request carrying `websocket` leaves the HTTP path before a `Request` is built,
+    # so a block that returned a Response would not have its status line sent as the frame.
+    seen = []
+    run_event(Channel.new.hello.websocket(1, body: 'hello'.b)) do |socket, _worker|
+      seen << socket
+      nil
+    end
+
+    assert_equal 1, seen.length, 'the event reached the block'
+    assert_equal Volucer::WebSocket::MESSAGE, seen.first.event
+    assert_equal 'hello', seen.first.payload, 'the body is the message, untouched'
+    assert_equal 7, seen.first.connection
+  end
+
+  def test_the_reply_becomes_the_response_body_and_is_a_frame
+    channel = Channel.new.hello.websocket(1, body: 'hi'.b)
+    run_event(channel) { |_socket, _worker| 'pong' }
+
+    response = channel.of(Volucer::MessageType::RESPONSE)
+    assert_equal 1, response.length, 'the exchange is one RESPONSE'
+    assert_equal ['pong'.b], channel.of(Volucer::MessageType::BODY).map(&:last)
+    assert_equal 1, channel.of(Volucer::MessageType::END_FRAME).length
+  end
+
+  def test_the_handshake_uri_and_the_clients_headers_reach_the_block
+    # An application authenticates once, at `open`, with the machinery it already has.
+    seen = []
+    run_event(
+      Channel.new.hello.websocket(
+        1, kind: 'open', headers: [%w[Authorization Bearer\ t]], uri: '/ws?room=7&token=abc'
+      )
+    ) do |socket, _worker|
+      seen << socket
+      nil
+    end
+
+    socket = seen.first
+    assert_equal Volucer::WebSocket::OPEN, socket.event
+    assert_equal 'Bearer t', socket.header('authorization'), 'case-insensitively'
+    assert_equal({ 'room' => '7', 'token' => 'abc' }, socket.query)
+  end
+
+  def test_a_close_is_answered_with_nothing
+    # There is nowhere to send a reply: the connection is what it would travel on.
+    channel = Channel.new.hello.websocket(1, kind: 'close')
+    run_event(channel) { |_socket, _worker| 'ignored' }
+
+    assert_empty channel.of(Volucer::MessageType::BODY)
+    assert_equal 1, channel.of(Volucer::MessageType::END_FRAME).length, 'the exchange still completes'
+  end
+
+  def test_a_block_that_raises_does_not_close_the_connection
+    # One message served badly is not a dead socket, and closing it would make an application bug look
+    # like a network failure to every client.
+    channel = Channel.new.hello.websocket(1, body: 'x'.b)
+    err = StringIO.new
+    channel.to_worker.seek(0)
+    worker = Volucer::Worker.new(channel.to_worker, channel.from_worker, err)
+    worker.on_websocket { |_socket, _worker| raise 'a handler bug' }
+    worker.run { |_request, _worker| Volucer::Response.text('a page') }
+
+    assert_equal 1, channel.of(Volucer::MessageType::END_FRAME).length, 'the exchange completed'
+    assert_includes err.string, 'a handler bug', 'and the failure was diagnosed'
+  end
+
+  def test_binary_and_json_are_read_without_reinterpreting_the_bytes
+    seen = []
+    run_event(Channel.new.hello.websocket(1, binary: true, body: "\x00\x01".b)) do |socket, _worker|
+      seen << socket
+      nil
+    end
+
+    socket = seen.first
+    assert socket.binary?
+    assert_equal "\x00\x01".b, socket.payload
+    assert_nil socket.json, 'a non-JSON payload decodes to nil rather than raising'
+  end
+
+  def test_the_helpers_ask_the_namespace
+    # **The helpers are CALLs on the channel**, so the fake server has to answer them: `call` writes a
+    # CALL and reads until the matching RETURN. The answers are queued in order, and the assertions read
+    # what the application *sent* ? which is what catches a helper asking the wrong question.
+    channel = Channel.new.hello.websocket(1, body: 'x'.b)
+
+    # Call ids count **down** from 0xFFFFFFFF, from the opposite end of the range to request ids.
+    [0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFFD].each do |call_id|
+      channel.write(
+        Volucer::Frame.new(
+          Volucer::MessageType::RETURN, call_id,
+          Volucer.json_bytes(
+            'ok' => true,
+            'result' => { 'joined' => true, 'delivered' => 3, 'closed' => [], 'closing' => true }
+          )
+        ).encode
+      )
+    end
+
+    channel.to_worker.seek(0)
+    err = StringIO.new
+    worker = Volucer::Worker.new(channel.to_worker, channel.from_worker, err)
+    reached = []
+    worker.on_websocket do |socket, _worker|
+      reached << socket.connection
+      socket.join('lobby')
+      socket.publish('lobby', 'news', except_: socket.connection)
+      socket.close(1008)
+      nil
+    end
+    worker.run { |_request, _worker| Volucer::Response.text('a page') }
+
+    assert_equal '', err.string, 'the worker reported a problem'
+    assert_equal [7], reached, "the block saw this connection's id"
+
+    calls = channel.of(Volucer::MessageType::CALL).map(&:last)
+    assert_equal %w[websocket.join websocket.publish websocket.close], calls.map { |c| c['name'] }
+    assert_equal 7, calls[0]['params']['connection']
+    assert_equal 'lobby', calls[1]['params']['channel']
+    assert_equal 7, calls[1]['params']['except'], 'the sender is skipped'
+    assert_equal Base64.strict_encode64('news'), calls[1]['params']['data']
+    assert_equal 1008, calls[2]['params']['code'], 'a refusal is code 1008'
   end
 end
 

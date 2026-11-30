@@ -400,9 +400,82 @@ method on a class you control — if you want to feed it `jemalloc`'s numbers or
 | `LOG` / `METRIC` | `Worker#emit_log`, `Worker#emit_metric` |
 | `CONTROL` | Answered by the SDK; `drain` and `shutdown` stop the loop |
 | `PING` / `PONG` | Answered by the SDK |
+| A WebSocket event | `Worker#on_websocket { }`, or `Worker#serve_websocket { }` for a worker serving only sockets; see below |
 
 `Worker#recycle` asks to be replaced after the current request, reported as
 `keep_alive = false` in `END`.
+
+## WebSockets
+
+With a `worker` or `attach` backend, Volucer owns the WebSocket connection and calls your block for
+events and messages. It handles the handshake, RFC 6455 frames, pings, and close codes. Each message
+arrives as an ordinary request whose body is the message, preserving the pool's one-request-at-a-time
+model. Idle connections use no worker slot or Ruby process.
+
+Configure the endpoint in the server's `volucer.toml`:
+
+```toml
+[sites.example.websockets]
+path    = "/ws"
+backend = "app"          # must be a `worker` or `attach` backend
+```
+
+and serve it:
+
+```ruby
+worker = Volucer::Worker.connect
+worker.on_websocket do |socket, _worker|
+  case socket.event
+  when Volucer::WebSocket::OPEN
+    socket.join('lobby')            # membership lives in the server's registry
+    nil
+  when Volucer::WebSocket::MESSAGE
+    socket.json['text']             # the return value becomes the reply frame
+  else
+    nil                             # CLOSE: free per-connection state here
+  end
+end
+worker.run(&Volucer::Rack.call(application))   # one worker, one loop, pages and sockets
+```
+
+The return value determines the reply: a `String` sends a frame matching the incoming type; other values
+send nothing. `CLOSE` events cannot be answered. If a block raises, the error is reported and an empty
+response is sent without closing the connection. Close it deliberately with `socket.close(1008)`.
+
+| `WebSocket` member | Purpose |
+| --- | --- |
+| `event` | `WebSocket::OPEN`, `.MESSAGE` or `.CLOSE` |
+| `connection` | This connection's ID, used by `send_to` and `except:` |
+| `payload`, `binary?`, `json`, `text` | Message bytes, frame type, and decoded forms |
+| `uri`, `query`, `header(name)` | Handshake request target, query, and client headers |
+| `protocol`, `site` | Negotiated subprotocol and owning site |
+| `send(payload, binary = nil)` | Send a frame on this connection |
+| `send_to(connection, payload)` | Send to another connection by ID |
+| `publish(channel, payload, except: nil)` | Send to every connection in a channel |
+| `join`, `leave`, `channels` | Manage membership in the server registry |
+| `close(code)`, `APPLICATION_CLOSE_CODES` | Close with a code; list the codes applications may send |
+
+`publish` returns `{'delivered' => n, 'closed' => [...]}`. The `closed` list identifies slow clients
+disconnected with `1011`.
+
+> **Ruby handles events; it does not poll sockets.** Between requests, the worker waits for work. A block
+> can send through the `WebSocket` helpers, while a cron job or queue consumer can publish through
+> `Rpc#websocket`. Volucer delivers to each recipient without a separate Ruby call.
+
+### From a process that serves no requests
+
+Use `Rpc#websocket` to get a `Volucer::WebSocketClient` for the same namespace over `[rpc]`. Since it has
+no connection of its own, it targets connections or channels explicitly:
+
+```ruby
+rpc = Volucer::Rpc.connect
+sent = rpc.websocket.publish('lobby', '{"text": "the market opened"}')
+puts "reached #{sent['delivered']}, closed #{sent['closed'].length}"
+```
+
+Available methods are `publish(channel, ?)`, `send_to(connection, ?)`, `close(connection, code)`,
+`connections(channel = nil)`, and `channels`. They use the same `websocket.*` calls as worker blocks.
+The backend's `services` must include `websocket` to grant access.
 
 ## gRPC
 

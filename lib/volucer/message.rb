@@ -6,9 +6,212 @@
 # Ruby web stack and none of them owns the wire. `Volucer::Rack.env` turns a Request into a
 # Rack environment; a framework adapter is that environment, not these objects.
 
+require 'base64'
+require 'json'
 require 'uri'
 
 module Volucer
+  # One event on a WebSocket connection, as a Ruby handler sees it.
+  #
+  # A connection is **not** a process. The server owns the socket and parses RFC 6455 frames, so a
+  # thousand idle connections hold no Ruby process at all; a message arrives here as an ordinary
+  # request, occupies a worker for as long as the block runs, and is released. That is the whole
+  # reason this object exists rather than a socket.
+  #
+  #   worker.on_websocket do |socket, worker|
+  #     case socket.event
+  #     when Volucer::WebSocket::OPEN
+  #       socket.join('lobby')            # membership lives in the server's registry
+  #       nil
+  #     when Volucer::WebSocket::MESSAGE
+  #       socket.json['text']            # the return value becomes the reply frame
+  #     else
+  #       nil                            # CLOSE: free per-connection state here
+  #     end
+  #   end
+  #   worker.run(&serve_page)            # one worker, one loop, pages and sockets
+  class WebSocket
+    # The handshake completed and the connection is live. Where an application authenticates:
+    # `uri` and `headers` are the client's own.
+    OPEN = 'open'
+    # One message arrived. `payload` is its bytes, and the block's return value is the reply.
+    MESSAGE = 'message'
+    # The connection ended, for any reason including a deploy. No reply is sent.
+    CLOSE = 'close'
+
+    # The four close codes an application may send, by number.
+    #
+    # The protocol's own codes belong to the framing layer, and `1005`/`1006` may not be sent at all
+    # ? so an application that wants to refuse a message is given `1008`, which is what the
+    # specification defines it for.
+    APPLICATION_CLOSE_CODES = [1000, 1001, 1008, 1011].freeze
+
+    attr_reader :site, :connection, :uri, :event, :payload, :protocol, :headers
+
+    def initialize(
+      calls:, site: '', connection: 0, uri: '/', event: MESSAGE, payload: +'', binary: false,
+      protocol: nil, headers: []
+    )
+      @calls = calls
+      @site = site
+      @connection = connection
+      @uri = uri
+      @event = event
+      @payload = payload.b
+      @binary = binary
+      @protocol = protocol
+      @headers = headers
+    end
+
+    # Build one from a request head, or `nil` when the request is not an event.
+    #
+    # One place, so the wire spelling ? `websocket.connection`, `.kind`, `.binary` ? lives in one
+    # place rather than in every caller.
+    def self.from(metadata, body, calls)
+      event = metadata['websocket']
+      return nil unless event.is_a?(Hash)
+
+      new(
+        calls: calls,
+        site: self.header_value(metadata, 'x-volucer-site').to_s,
+        connection: event.fetch('connection', 0).to_i,
+        uri: metadata.fetch('uri', '/').to_s,
+        event: event.fetch('kind', MESSAGE).to_s,
+        payload: body,
+        binary: event['binary'] == true,
+        protocol: self.header_value(metadata, 'sec-websocket-protocol'),
+        headers: self.pairs(metadata['headers'])
+      )
+    end
+
+    # A `[[name, value], ?]` field as pairs, dropping anything malformed.
+    def self.pairs(value)
+      return [] unless value.is_a?(Array)
+
+      value.filter_map do |pair|
+        [pair[0].to_s, pair[1].to_s] if pair.is_a?(Array) && pair.length == 2
+      end
+    end
+
+    # A header's value from a request head, case-insensitively.
+    def self.header_value(metadata, name)
+      lowered = name.downcase
+      self.pairs(metadata['headers']).each do |key, value|
+        return value if key.downcase == lowered
+      end
+      nil
+    end
+
+    # Whether the message arrived as a binary frame.
+    def binary?
+      @binary
+    end
+
+    # The payload decoded as UTF-8, with replacement rather than an exception.
+    def text
+      @payload.dup.force_encoding(Encoding::UTF_8).scrub
+    end
+
+    # The payload decoded as JSON, or `nil` when it is not JSON.
+    #
+    # `nil` rather than an exception: a text frame is not required to be JSON, and a block that
+    # raised on a malformed message would take a connection down for a client's mistake. An
+    # application that *requires* JSON should check and call `close(1008)`.
+    def json
+      return nil if @payload.empty?
+
+      JSON.parse(@payload)
+    rescue JSON::ParserError
+      nil
+    end
+
+    # A header's value, case-insensitively, or `nil`.
+    def header(name)
+      lowered = name.downcase
+      @headers.each { |key, value| return value if key.downcase == lowered }
+      nil
+    end
+
+    # The query string's parameters, decoded.
+    def query
+      mark = @uri.index('?')
+      return {} if mark.nil?
+
+      URI.decode_www_form(@uri[(mark + 1)..]).to_h
+    rescue ArgumentError
+      {}
+    end
+
+    # Send a message to **this** connection.
+    #
+    # `binary` defaults to the type the peer last sent, which makes a reply to a text message a text
+    # message without the block saying so.
+    def send(payload, binary = nil)
+      send_to(@connection, payload, binary.nil? ? @binary : binary)
+    end
+
+    # Send a message to **another** connection, by id.
+    def send_to(connection, payload, binary = false)
+      @calls.call('websocket.send', {
+                    'connection' => connection,
+                    'data' => self.class.encode(payload),
+                    'binary' => binary
+                  })
+    end
+
+    # Send a message to every connection in a channel, optionally skipping one.
+    #
+    # **One call, N sockets, no Ruby per recipient.** The answer names how many were reached and, in
+    # `'closed'`, which could not keep up and are being disconnected with `1011`.
+    def publish(channel, payload, binary = false, except_: nil)
+      params = {
+        'channel' => channel,
+        'data' => self.class.encode(payload),
+        'binary' => binary
+      }
+      params['except'] = except_ unless except_.nil?
+      @calls.call('websocket.publish', params)
+    end
+
+    # Join a channel, so a `publish` reaches this connection.
+    #
+    # **Membership is the server's, not this object's**: a publish from *another* connection's block
+    # ? or from a cron script over `[rpc]` ? has to see it, so the list lives in the connection
+    # registry.
+    def join(channel)
+      @calls.call('websocket.join', { 'connection' => @connection, 'channel' => channel })
+    end
+
+    # Leave a channel.
+    def leave(channel)
+      @calls.call('websocket.leave', { 'connection' => @connection, 'channel' => channel })
+    end
+
+    # The channels this connection is in.
+    def channels
+      @calls.call('websocket.channelsOf', { 'connection' => @connection })['channels']
+    end
+
+    # Close this connection with a code.
+    def close(code = 1000, reason = '')
+      unless APPLICATION_CLOSE_CODES.include?(code)
+        raise ArgumentError,
+              "#{code} is not a close code an application may send; the codes are " \
+              "#{APPLICATION_CLOSE_CODES.join(', ')}"
+      end
+
+      params = { 'connection' => @connection, 'code' => code }
+      params['reason'] = reason unless reason.empty?
+      @calls.call('websocket.close', params)
+    end
+
+    # Base64 of a payload, which is how a frame's bytes travel in a JSON parameter.
+    def self.encode(payload)
+      raw = payload.is_a?(String) ? payload.b : payload.to_s.b
+      Base64.strict_encode64(raw)
+    end
+  end
+
   # One request, as it arrived on the channel.
   #
   # `headers` is a list of pairs rather than a Hash, because the same name may arrive twice

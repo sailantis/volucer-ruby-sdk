@@ -9,6 +9,26 @@ as unreleased is not installed by anyone until the tag exists.
 
 ## [Unreleased]
 
+### Added
+
+- **Server-owned WebSockets.** `Worker#serve_websocket { }` serves sockets on `worker` and `attach`
+  backends; `Worker#on_websocket { }` registers a block so a worker can serve pages and sockets. Events
+  provide a `Volucer::WebSocket` with the connection ID, event type, message, and handshake URI and
+  headers on `open`, allowing authentication at connection time. The return value sends the reply
+  frame; block errors are reported without closing the connection.
+
+  Volucer owns the socket and parses RFC 6455 frames, so idle connections use no worker slot. Each
+  message is handled as an ordinary request, and the handshake advertises the `websocket` capability so
+  only compatible workers receive events.
+
+  `send`, `send_to`, and `publish` send to connections or channels; `join`, `leave`, and `channels`
+  manage membership. `close` closes with a code, and the connection count reports the number of
+  connections. `publish` reaches all channel members in one round trip; its `closed` result identifies
+  slow clients disconnected with `1011`.
+
+- **`Rpc#websocket` and `Volucer::WebSocketClient`** let cron jobs, queue consumers, and CLI tools use
+  the same `websocket.*` namespace over `[rpc]`, targeting connections or channels without a worker slot.
+
 ## [0.2.0] - 2026-11-16
 
 Installed by `gem install volucer-worker` from this tag. A **minor** release: the wire protocol

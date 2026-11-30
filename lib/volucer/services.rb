@@ -58,7 +58,61 @@ module Volucer
   # The shape is PSR-16's, which the server implements: a missing key is `nil` rather than an
   # exception, and a *failure* is an exception, because those are different things and a cache that
   # returned `nil` for a broken server would be a cache that silently stopped caching.
-  class Kv
+  # Reaching live WebSocket connections from a process that serves no requests.
+#
+# The other side of the same namespace {WebSocket} uses from inside a handler, and separate from it for
+# one reason: a handler's object means "this connection", and this one has no connection of its own, so
+# it names what it reaches. The namespace behind both is the same, so a deployment cannot have one
+# plane without the other.
+class WebSocketClient
+  def initialize(calls)
+    @calls = calls
+  end
+
+  # Send a message to every connection in a channel, optionally skipping one.
+  #
+  # **One call, N sockets, no Ruby per recipient.** The answer names how many were reached and, in
+  # `'closed'`, which could not keep up and are being disconnected with `1011`.
+  def publish(channel, payload, binary = false, except_: nil)
+    params = {
+      'channel' => channel,
+      'data' => WebSocket.encode(payload),
+      'binary' => binary
+    }
+    params['except'] = except_ unless except_.nil?
+    @calls.call('websocket.publish', params)
+  end
+
+  # Send a message to one connection, by id.
+  def send_to(connection, payload, binary = false)
+    @calls.call('websocket.send', {
+                  'connection' => connection,
+                  'data' => WebSocket.encode(payload),
+                  'binary' => binary
+                })
+  end
+
+  # Close one connection with a code.
+  def close(connection, code = 1000)
+    @calls.call('websocket.close', { 'connection' => connection, 'code' => code })
+  end
+
+  # How many connections are in a channel, or in the whole deployment when `channel` is `nil`.
+  #
+  # A **count**, never a list: who else is connected is not something this server tells an
+  # application.
+  def connections(channel = nil)
+    params = channel.nil? ? {} : { 'channel' => channel }
+    @calls.call('websocket.connections', params)['connections']
+  end
+
+  # The channels that have at least one connection ? names, not people.
+  def channels
+    @calls.call('websocket.channels', {})['channels']
+  end
+end
+
+class Kv
     # The storage name this handle reaches.
     attr_reader :storage
 

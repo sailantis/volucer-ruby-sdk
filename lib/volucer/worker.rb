@@ -279,7 +279,14 @@ module Volucer
                   # alternative is worse than a missing feature: an SDK that predates the field reads
                   # an absent length as 0, concludes there is nothing to read, and then takes the
                   # first BODY frame for its own response.
-                  'stream_request_body' => true
+                  'stream_request_body' => true,
+                  # **This SDK can serve a WebSocket connection's events.** The server routes an
+                  # `open`, `message` or `close` only to a worker that says so, and refuses the
+                  # handshake when any worker in the pool did not ? so a client retries rather than
+                  # believing it is connected to a process that cannot answer. Same direction as
+                  # `stream_request_body`, and for the sharper reason: an older SDK decodes this as
+                  # false and is simply never offered a connection.
+                  'websocket' => true
                 })
 
       @checksum = false if offer
@@ -344,6 +351,34 @@ module Volucer
     def on_grpc(&handler)
       @grpc_handler = handler
     end
+
+    # Register the block a WebSocket event reaches, **without** starting the loop.
+    #
+    # The sibling of `on_call` and `on_grpc`, and it exists for the same reason: a worker that serves
+    # both pages and sockets registers both and then calls `run`, because `run` is what installs the
+    # loop and it can only be installed once.
+    #
+    #   worker.on_websocket { |socket, worker| ... }
+    #   worker.run(&serve_page)          # one loop, two kinds of work
+    def on_websocket(&handler)
+      @websocket_handler = handler
+    end
+
+    # Register the block **and** serve until the channel closes.
+    #
+    # The shortcut for a worker that serves only sockets. What the block returns becomes the reply: a
+    # String for a frame of the peer's own type, anything else for nothing.
+    def serve_websocket(&handler)
+      on_websocket(&handler)
+      run do |_request, _worker|
+        Response.text(
+          "this worker serves WebSocket connections; an HTTP request reached it because its\n" \
+          "backend has no HTTP route and this process has no HTTP handler\n",
+          404
+        )
+      end
+    end
+
 
     # Emit a log record without touching the protocol stream.
     def emit_log(message, level = 'info')
@@ -446,7 +481,7 @@ module Volucer
     def dispatch(header, payload)
       case header.message_type
       when MessageType::REQUEST
-        if @http_handler.nil? && @grpc_handler.nil?
+        if @http_handler.nil? && @grpc_handler.nil? && @websocket_handler.nil?
           diagnose(
             'the server sent a REQUEST to a consumer; this worker is configured for the ' \
             'wrong mode, and the request is being refused'
@@ -495,6 +530,13 @@ module Volucer
       # that distinct from an explicit `0` — a correctly empty body — is what makes it readable.
       body = read_body(header.request_id, metadata['body_len']&.to_i)
 
+      # **A WebSocket event leaves the HTTP path entirely.** Its reply is a frame rather than a
+      # response head, and its `close` has no reply at all — so it is branched here, before a `Request`
+      # is built. A block that returned a Response for an event would otherwise have its status line
+      # sent as the frame.
+      event = WebSocket.from(metadata, body, self)
+      return serve_websocket_event(event) unless event.nil?
+
       request = Request.new(
         method: metadata.fetch('method', 'GET').to_s,
         uri: metadata.fetch('uri', '/').to_s,
@@ -529,6 +571,40 @@ module Volucer
 
       duration_us = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1_000_000).to_i
       respond(response, app_status, duration_us)
+    end
+
+    # Answer one WebSocket event, and put the reply ? if any ? on the wire.
+    #
+    # The reply is an ordinary RESPONSE because an event *is* an ordinary request: the server reads
+    # the body as a frame instead of writing it to a socket, and that is the only difference.
+    #
+    # A block that raised served *one message* badly. Closing the socket would make an application
+    # bug look like a network failure to every client, so the failure is diagnosed and answered with
+    # an empty body; a handler that wants the client gone calls `WebSocket#close`.
+    def serve_websocket_event(event)
+      started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      app_status = 0
+      reply = nil
+
+      begin
+        raise ProtocolError,
+              'a WebSocket event arrived at a worker that registered no WebSocket handler; call ' \
+              'Worker#on_websocket or Worker#serve_websocket' if @websocket_handler.nil?
+
+        reply = @websocket_handler.call(event, self)
+      rescue StandardError => e
+        diagnose("uncaught #{e.class} while serving a WebSocket #{event.event}: #{e.message}")
+        app_status = 1
+      end
+
+      # **A close is never answered.** The connection is what the reply would travel on, and there is
+      # nothing to send it on ? so the exchange completes with an empty body purely to release the
+      # server's request slot.
+      reply = nil if event.event == WebSocket::CLOSE
+
+      payload = reply.is_a?(String) ? reply.b : ''
+      duration_us = ((Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1_000_000).to_i
+      respond(Response.new(200, [], payload), app_status, duration_us)
     end
 
     # Read the request body from the BODY frames that follow a REQUEST.

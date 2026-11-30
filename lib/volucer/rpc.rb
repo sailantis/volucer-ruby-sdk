@@ -316,6 +316,22 @@ module Volucer
       Jobs.new(self, pipeline)
     end
 
+    # A handle for reaching live WebSocket connections.
+    #
+    # **This is the call a process with no worker slot needs.** A queue consumer, a cron script, a CLI
+    # tool ? none of them serves requests, so none of them can be *asked* to answer a WebSocket event.
+    # What they can do is reach a connection that is already open: one CALL over `[rpc]`, and the
+    # server's registry fans out to every socket in a channel with no Ruby involved per recipient.
+    #
+    # This backend's token must be granted `websocket` in its `services` list.
+    #
+    #   rpc = Volucer::Rpc.connect
+    #   sent = rpc.websocket.publish('lobby', '{"text":"the market opened"}')
+    #   puts "reached #{sent['delivered']}, closed #{sent['closed'].length}"
+    def websocket
+      WebSocketClient.new(self)
+    end
+
     # ----------------------------------------------------------------- transport
 
     private
