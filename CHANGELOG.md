@@ -9,8 +9,13 @@ as unreleased is not installed by anyone until the tag exists.
 
 ## [Unreleased]
 
-Available from RubyGems when this version is tagged. A **minor** release: new public API, and nothing an
-existing worker application depends on changes.
+Nothing yet.
+
+## [0.4.0] - 2026-12-09
+
+Installed by `gem install volucer-worker` from this tag. A **minor** release: an `attach`
+pool can now be deployed by handing its relay to a successor master, and the supervisor no
+longer deletes a relay that is not its own.
 
 ### Added
 
@@ -28,6 +33,23 @@ existing worker application depends on changes.
   reports `0`. The value is ordered rather than opaque on purpose: a pid changes on every recycle
   whether or not the code did, so a pool mid-hand-over is visible as two `boot_id`s, and
   `volucer workers restart` can tell "a new master answered" from "the same one did again".
+
+### Fixed
+
+- **The `attach` supervisor could delete a live relay, and could not be handed over.** `listen`
+  unlinked the configured path before binding, which deleted the socket a *running* predecessor was
+  serving from, and `serve`'s `ensure` block unlinked it unconditionally, which deleted a
+  *successor's* socket on a drained master's way out. Both are fixed by binding a temporary name and
+  renaming it into place, and by removing the path only while it is still ours. `USR2` and `USR1`
+  on a master are now handled too: the first drains, the second is answered rather than terminating
+  a process whose access log volucer owns.
+
+## [0.3.0] - 2026-12-09
+
+Installed by `gem install volucer-worker` from this tag. A **minor** release: gRPC services
+over the worker protocol, and server-owned WebSockets.
+
+### Added
 
 - **gRPC services.** `Volucer::Grpc::ServiceDispatcher` registers services by their gRPC name and
   answers calls: it unframes the request, decodes it into the message class the schema names, frames the
@@ -70,16 +92,7 @@ existing worker application depends on changes.
 
 - **`test/test_grpc_end_to_end.rb`** drives a real gRPC call against the real server with a
   `protoc`-generated message, and asserts the status arrives in the trailers.
-
 ### Fixed
-
-- **The `attach` supervisor could delete a live relay, and could not be handed over.** `listen`
-  unlinked the configured path before binding, which deleted the socket a *running* predecessor was
-  serving from, and `serve`'s `ensure` block unlinked it unconditionally, which deleted a
-  *successor's* socket on a drained master's way out. Both are fixed by binding a temporary name and
-  renaming it into place, and by removing the path only while it is still ours. `USR2` and `USR1`
-  on a master are now handled too: the first drains, the second is answered rather than terminating
-  a process whose access log volucer owns.
 
 - **`GrpcResponse` is accepted as a handler's return value.** `on_grpc` was registering a block whose
   result the normaliser rejected, so the README's example raised `ProtocolError` on the first call.
@@ -155,6 +168,8 @@ gains a capability the server opts into, and nothing a worker application does c
 First release: the worker protocol, the request/response exchange, the call plane, the Rack
 adapter, and the attach supervisor.
 
-[Unreleased]: https://github.com/sailantis/volucer-ruby-sdk/compare/v0.2.0...main
+[Unreleased]: https://github.com/sailantis/volucer-ruby-sdk/compare/v0.4.0...main
+[0.4.0]: https://github.com/sailantis/volucer-ruby-sdk/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/sailantis/volucer-ruby-sdk/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/sailantis/volucer-ruby-sdk/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/sailantis/volucer-ruby-sdk/releases/tag/v0.1.0
