@@ -20,8 +20,14 @@
 require 'minitest/autorun'
 require 'json'
 require 'socket'
+require 'stringio'
+require 'open3'
 require 'tmpdir'
 require 'fileutils'
+# The library itself, for the in-process helpers below (`Handover.read_body` speaks the protocol
+# rather than reimplementing it). The e2e classes drive it only through a subprocess, so this adds
+# no coupling to what they assert.
+require_relative '../lib/volucer'
 
 module EndToEnd
   SDK_ROOT = File.expand_path('..', __dir__)
@@ -397,6 +403,361 @@ class AttachEndToEndTest < Minitest::Test
     assert_includes lines, 'clean', "the worker never reported a clean exit:\n#{lines}"
     assert_operator lines.scan('accepted').length, :>=, 2,
                     "recycling did not dial the relay again:\n#{lines}"
+  end
+end
+
+# A master that reports the boot it stamped, and notes when it drains.
+#
+# Started either by volucer (`command`, which exports `VOLUCER_RELAY_SOCKET`) or directly by a test
+# (which passes the relay as an argument), so the same fixture proves both halves: that a
+# successor's `rename` publishes the path, and that the predecessor notices and drains with no
+# signal at all.
+#
+# The boot id is logged because it is otherwise invisible: a `HELLO_ACK` only ever reports the boot
+# of whichever master the relay last led to, so a hand-over cannot be observed from a handshake
+# alone. The handler reports it in the body as well, which is what makes "a *different* master
+# answered" assertable from outside the process.
+HANDOVER_SUPERVISOR = <<~'RUBY'
+  $LOAD_PATH.unshift(File.join(ARGV[0], 'lib'))
+  require 'volucer'
+
+  log = ARGV[1]
+  # Absent when volucer started this process: the address then arrives in
+  # `VOLUCER_RELAY_SOCKET`, which is the form a deployment uses -- one copy of the address instead
+  # of two that can drift.
+  relay = ARGV[2]
+
+  def note(log, line)
+    # Appended, never buffered: a forked child would otherwise re-emit whatever the master had
+    # buffered, and the pid is part of every line because two masters write to this one file.
+    File.open(log, 'a') { |handle| handle.puts("#{Process.pid} #{line}") }
+  end
+
+  handler = Volucer::Rack.handler(
+    lambda do |env|
+      body = "boot=#{Volucer::Supervisor.boot_id} pid=#{Process.pid} uri=#{env['PATH_INFO']}"
+      [200, { 'Content-Type' => 'text/plain' }, [body]]
+    end
+  )
+
+  note(log, 'started')
+  Thread.new do
+    sleep 0.01 while Volucer::Supervisor.boot_id.zero?
+    note(log, "boot #{Volucer::Supervisor.boot_id}")
+  end
+
+  begin
+    Volucer::Supervisor.serve(relay, handler, children: 2)
+  ensure
+    note(log, 'drained')
+  end
+RUBY
+
+module Handover
+  def self.boots(log)
+    return [] unless File.file?(log)
+
+    File.read(log).lines.filter_map do |line|
+      line.split(' ')[-1].to_i if line.include?(' boot ')
+    end
+  end
+
+  def self.body_field(body, name)
+    body.to_s.split.find { |part| part.start_with?("#{name}=") }&.split('=', 2)&.last ||
+      raise("no #{name.inspect} in #{body.inspect}")
+  end
+
+  def self.wait_for(log, needle, timeout: 20)
+    deadline = Time.now + timeout
+    while Time.now < deadline
+      return if File.file?(log) && File.read(log).include?(needle)
+
+      sleep 0.02
+    end
+    raise "no master ever said #{needle.inspect}:\n#{File.file?(log) ? File.read(log) : '<no log>'}"
+  end
+
+  # The frames a server sends: HELLO, then one REQUEST with no body.
+  def self.hello_and_request(uri)
+    hello = Volucer.json_bytes('protocol_version' => 1)
+    request = Volucer.json_bytes(
+      'method' => 'GET', 'uri' => uri, 'protocol' => 'HTTP/1.1',
+      'headers' => [%w[host example.test]], 'remote_addr' => '127.0.0.1',
+      'body_len' => 0, 'script_filename' => '/srv/app.rb', 'https' => false
+    )
+    Volucer::Frame.new(Volucer::MessageType::HELLO, 0, hello).encode +
+      Volucer::Frame.new(Volucer::MessageType::REQUEST, 1, request).encode
+  end
+
+  # Read frames until END, returning the RESPONSE body.
+  #
+  # The reading half of `Worker` is reused rather than reimplemented: it already skips `LOG`,
+  # `METRIC` and `EVENT` -- frames an application may emit at any time and which carry no request
+  # id, so a hand-written reader that treated one as the response would fail only when the
+  # application happened to log.
+  def self.read_body(connection)
+    worker = Volucer::Worker.new(connection, connection, StringIO.new)
+    body = ''.b
+    loop do
+      header = worker.read_header
+      raise 'the master closed the connection before answering' if header.nil?
+
+      payload = worker.read_payload(header)
+      case header.message_type
+      when Volucer::MessageType::RESPONSE then body = ''.b
+      when Volucer::MessageType::BODY then body += payload if header.request_id == 1
+      when Volucer::MessageType::END_FRAME then return body
+      when Volucer::MessageType::ERROR then raise "the worker reported an error: #{payload.inspect}"
+      end
+    end
+  end
+
+  def self.exchange(path)
+    socket = UNIXSocket.new(path)
+    socket.write(hello_and_request('/probe'))
+    read_body(socket)
+  ensure
+    socket&.close
+  end
+end
+
+# Two masters, one relay path, no server and no signals -- the SDK's half of a hand-over.
+#
+# Deliberately server-free, so it runs anywhere with `fork` and `UNIXServer`. What it proves is
+# exactly the part the SDK owns, and every clause of it is a defect that was found in a real
+# deployment:
+#
+# * the path is never absent, because the socket is bound under a temporary name and `File.rename`d
+#   onto it -- so a dial between the two never fails with "no such file";
+# * the predecessor *notices* the takeover at its next accept-loop wake and drains itself, with
+#   nobody sending it a signal;
+# * the predecessor leaves the path alone on exit, because the path is the successor's now.
+#
+# The failure these guard against is silent: a hand-over that looks complete, with a relay nobody
+# is listening on behind it.
+class MasterHandoverTest < Minitest::Test
+  def setup
+    skip 'the hand-over needs Process.fork()' unless Process.respond_to?(:fork)
+    skip 'the hand-over needs UNIXServer' unless defined?(UNIXServer)
+
+    @root = Dir.mktmpdir('volucer-ruby-handover-')
+    @log = File.join(@root, 'masters.log')
+    @relay_path = File.join(@root, 'relay.sock')
+    @relay = "unix:#{@relay_path}"
+    @script = File.join(@root, 'master.rb')
+    File.write(@script, HANDOVER_SUPERVISOR)
+    @pids = []
+  end
+
+  def teardown
+    @pids.each do |pid|
+      begin
+        Process.kill('KILL', pid)
+        Process.wait(pid)
+      rescue Errno::ESRCH, Errno::ECHILD
+        nil
+      end
+    end
+    FileUtils.remove_entry(@root) if @root && File.directory?(@root)
+  end
+
+  def start_master
+    pid = Process.spawn(RbConfig.ruby, @script, EndToEnd::SDK_ROOT, @log, @relay,
+                        out: File.join(@root, "out-#{@pids.length}.log"),
+                        err: File.join(@root, "err-#{@pids.length}.log"))
+    @pids << pid
+    pid
+  end
+
+  def test_a_successor_takes_the_relay_and_the_predecessor_drains_by_itself
+    predecessor = start_master
+    Handover.wait_for(@log, ' boot ')
+
+    first = Handover.exchange(@relay_path)
+    predecessor_boot = Integer(Handover.body_field(first, 'boot'))
+    assert_operator predecessor_boot, :>, 0, 'a master stamps a real boot time'
+    assert File.exist?(@relay_path)
+
+    # --- the hand-over, with no signal and no server involved ---
+    start_master
+    deadline = Time.now + 20
+    sleep 0.02 while Time.now < deadline && Handover.boots(@log).length < 2
+    assert_equal 2, Handover.boots(@log).length, 'both masters stamped a boot'
+
+    # The predecessor drained on its own, which is the accept loop noticing the path no longer
+    # leads to it. Nothing signalled it: this test sends no signal at all.
+    _, status = Process.waitpid2(predecessor)
+    assert status.success?,
+           "the predecessor exited cleanly:\n#{File.read(File.join(@root, 'err-0.log'))}"
+
+    successor_boot = Handover.boots(@log).max
+    assert_operator successor_boot, :>, predecessor_boot, "the successor's boot is newer"
+
+    # And the relay leads to the successor: the drained predecessor did not unlink a socket that is
+    # no longer its own.
+    assert File.exist?(@relay_path), "the predecessor left the successor's socket alone"
+    after = Handover.exchange(@relay_path)
+    assert_equal successor_boot.to_s, Handover.body_field(after, 'boot')
+    refute_equal Handover.body_field(first, 'pid'), Handover.body_field(after, 'pid'),
+                 "a different master's child answered, which is what a deploy has to change"
+  end
+
+  def test_sigusr2_drains_the_master_without_a_successor
+    # `USR2` is what a service manager (or volucer) sends after a successor is already listening.
+    # Asserted separately from the takeover because it is a different mechanism reaching the same
+    # decision: the predecessor must stop accepting and exit, and it must still remove its own path,
+    # since nobody took it over.
+    master = start_master
+    Handover.wait_for(@log, ' boot ')
+    Handover.exchange(@relay_path)
+    assert File.exist?(@relay_path)
+
+    Process.kill('USR2', master)
+    _, status = Process.waitpid2(master)
+    assert status.success?,
+           "a signalled drain is a clean exit:\n#{File.read(File.join(@root, 'err-0.log'))}"
+    assert_includes File.read(@log), 'drained'
+    refute File.exist?(@relay_path),
+           'with no successor, the master still owns the path and still removes it'
+  end
+
+  def test_sighup_is_answered_with_guidance_rather_than_ignored
+    # `HUP` belongs to volucer, not to a master, and saying so is the useful answer. The default
+    # disposition is *terminate*, so a master that left it alone would die on a signal aimed at the
+    # server -- and one that silenced it would leave an operator believing the application reloaded.
+    master = start_master
+    Handover.wait_for(@log, ' boot ')
+
+    Process.kill('HUP', master)
+    sleep 0.3
+    assert Process.waitpid(master, Process::WNOHANG).nil?, 'HUP did not kill the master'
+
+    Process.kill('USR2', master)
+    Process.waitpid(master)
+    err = File.read(File.join(@root, 'err-0.log'))
+    assert_includes err, 'HUP ignored'
+    assert_includes err, 'USR2'
+  end
+end
+
+# `volucer workers restart` deploys an `attach` pool by handing it to a successor master.
+#
+# This is the deployment the mechanism exists for, and it is the one figure `boot_id` was added
+# for: an `attach` worker is a *copy* of its master, so restarting children runs the same code. Only
+# a new master runs new code, and only `boot_id` can prove that one did.
+class HandoverEndToEndTest < Minitest::Test
+  def setup
+    unless Process.respond_to?(:fork) && defined?(UNIXServer)
+      skip 'the hand-over needs Process.fork() and UNIXServer'
+    end
+    if EndToEnd.binary.nil?
+      flunk 'VOLUCER_E2E=1 but no volucer binary was found; set VOLUCER_BIN' if EndToEnd.required?
+
+      skip 'no volucer binary: set VOLUCER_BIN or build the server checkout'
+    end
+
+    @root = Dir.mktmpdir('volucer-ruby-roll-')
+    File.write(File.join(@root, 'app.rb'), "# served by the attached worker\n")
+    @log = File.join(@root, 'masters.log')
+    @relay_path = File.join(@root, 'relay.sock')
+    @port = EndToEnd.free_port
+    status_port = EndToEnd.free_port
+    script = File.join(@root, 'master.rb')
+    File.write(script, HANDOVER_SUPERVISOR)
+
+    @config = File.join(@root, 'volucer.toml')
+    relay = "unix:#{@relay_path}"
+    # A TOML *literal* string for the command, because a Windows path in a basic string turns `\U`
+    # into a unicode escape. It is assembled from locals first: a literal string cannot span
+    # lines, so wrapping the interpolation would put a newline inside the value.
+    ruby = RbConfig.ruby.tr('\\', '/')
+    root_path = EndToEnd::SDK_ROOT.tr('\\', '/')
+    script_path = script.tr('\\', '/')
+    File.write(@config, <<~TOML)
+      [server]
+      default_backend = "rb"
+      http = "127.0.0.1:#{@port}"
+      document_root = "#{@root.tr('\\', '/')}"
+      front_controller = "app.rb"
+      script_extensions = ["rb"]
+
+      [status]
+      listen = "127.0.0.1:#{status_port}"
+      allow = ["workers.list", "workers.restart"]
+
+      [backends.rb]
+      kind = "attach"
+      relay = "#{relay}"
+      workers = 2
+      max_requests = 1000
+      command = '#{ruby} #{script_path} #{root_path} #{@log}'
+    TOML
+    raise 'the command contains a single quote' if File.read(@config).include?("''")
+
+    @pid = Process.spawn(EndToEnd.binary, 'serve', '--config', @config,
+                         out: File.join(@root, 'stdout.log'), err: File.join(@root, 'stderr.log'))
+    wait_until_ready
+  end
+
+  def teardown
+    if @pid
+      begin
+        Process.kill('TERM', @pid)
+        Process.wait(@pid)
+      rescue Errno::ESRCH, Errno::ECHILD, Errno::EINVAL
+        nil
+      end
+    end
+    FileUtils.remove_entry(@root) if @root && File.directory?(@root)
+  end
+
+  def wait_until_ready
+    deadline = Time.now + 60
+    while Time.now < deadline
+      begin
+        EndToEnd.http_get(@port, '/health')
+        return
+      rescue StandardError
+        if Process.waitpid(@pid, Process::WNOHANG)
+          flunk "the server exited before answering:\n" \
+                "#{File.read(File.join(@root, 'stderr.log')) rescue ''}"
+        end
+        sleep 0.05
+      end
+    end
+    flunk "the server never answered within 60s\n" \
+          "#{File.read(File.join(@root, 'stderr.log')) rescue ''}"
+  end
+
+  def test_a_restart_hands_the_pool_to_a_newer_master
+    # Before the roll: volucer started exactly one master, and the pool is answering from it.
+    status, _, body = EndToEnd.http_get(@port, '/before')
+    assert_equal 200, status, body
+    before = Integer(Handover.body_field(body, 'boot'))
+    assert_operator before, :>, 0, 'the master volucer started stamped a boot id'
+    assert File.exist?(@relay_path), 'the master published the relay it was told to'
+
+    # --- the deployment: `volucer workers restart`, which is what a deploy script runs ---
+    out, err, status = Open3.capture3(EndToEnd.binary, 'workers', 'restart', '--config', @config)
+    # The sweep reports `replaced` rather than `stale`, which is the difference between "a new
+    # master answered" and "the same one did again". Volucer's exit status is the deploy's own
+    # answer, so it is asserted rather than parsed out of the sentence.
+    assert status.success?, "the roll finished in one pass:\n#{out}\n#{err}"
+    assert_includes out, 'replaced'
+
+    boots = Handover.boots(@log)
+    assert_operator boots.length, :>=, 2, "a successor master booted:\n#{File.read(@log)}"
+
+    # And the answer to the question `boot_id` exists for: the pool now runs a *newer* master, so a
+    # child forked after this point is running whatever code that master loaded.
+    status, _, body = EndToEnd.http_get(@port, '/after')
+    assert_equal 200, status, body
+    after = Integer(Handover.body_field(body, 'boot'))
+    assert_operator after, :>, before, "the pool is still on the old master:\n#{File.read(@log)}"
+
+    # The path is still the successor's: the retired predecessor did not unlink it on the way out,
+    # which is the bug that leaves a finished roll behind a dead relay.
+    assert File.exist?(@relay_path), 'the relay survived the hand-over'
   end
 end
 

@@ -156,7 +156,24 @@ module Volucer
       @job_handler = nil
       @grpc_handler = nil
       @last_call_was_known = true
+      # Which master boot this worker inherited, reported as `boot_id` in `HELLO_ACK`.
+      #
+      # Zero means unknown, which is what a `worker` backend -- a process volucer `exec`s, with
+      # no master above it -- honestly reports. Under `Volucer::Supervisor` the master stamps a
+      # value before the first fork and each child inherits it, so a pool mid-hand-over is
+      # visible as two values rather than as nothing at all.
+      @boot_id = 0
     end
+
+    # Which master boot this worker inherited.
+    attr_reader :boot_id
+
+    # Record the boot id the master stamped, so the handshake can report it.
+    #
+    # Called by `Volucer::Supervisor.serve_one` in the child. Applications do not need this: the
+    # master sets it once and every child inherits the value, and a worker with no master leaves
+    # it at zero.
+    attr_writer :boot_id
 
     # Write a diagnostic line to stderr.
     #
@@ -286,7 +303,14 @@ module Volucer
                   # believing it is connected to a process that cannot answer. Same direction as
                   # `stream_request_body`, and for the sharper reason: an older SDK decodes this as
                   # false and is simply never offered a connection.
-                  'websocket' => true
+                  'websocket' => true,
+                  # **Which master this child came from.** Zero without a master, which is what a
+                  # `worker` backend honestly is: an `exec`ed process has nobody above it to
+                  # inherit a boot from. Under a supervisor the value is the master's, stamped
+                  # before the fork, so a deployment can tell whether the pool it is talking to
+                  # has turned over yet -- a pid cannot say that, because a pid changes on every
+                  # recycle whether or not the code did.
+                  'boot_id' => @boot_id
                 })
 
       @checksum = false if offer

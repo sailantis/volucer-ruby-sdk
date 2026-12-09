@@ -238,6 +238,41 @@ ActiveRecord checks connections out lazily, per request, and `ActionDispatch::Ex
 them to the pool afterwards — which is why `Volucer::Rack.handler` is the right wrapper for a
 Rails app and a bare `proc` is not.
 
+### Deploying: a master hand-over
+
+Workers inherit the loaded classes and process state from their master. Restarting workers therefore
+runs the same code; deploying new code requires starting a successor master on the same relay.
+
+`Supervisor.listen` publishes a Unix socket path by binding a temporary name and renaming it to the
+configured path with `File.rename`. The rename is atomic, so clients can connect to either the
+predecessor or the successor without an interval when the path is absent. Connections already held
+by the predecessor remain with it, allowing established requests to finish there.
+
+The predecessor then:
+
+* detects the path replacement at its next accept-loop wake and begins draining;
+* removes the path on exit only if it still owns it, preserving the successor's socket.
+
+No signal is required for this hand-over. A service manager can send `USR2` to request the same
+drain. `HUP` and `USR1` produce a line identifying the process that received them; the master does
+not reload configuration or maintain an access log.
+
+```sh
+# 1. atomically place the new code on disk
+# 2. start the successor (in its own unit or with `command =` under attach)
+# 3. roll the pool by re-dialing idle slots to the successor
+volucer workers restart --config /etc/volucer/volucer.toml
+# 4. the predecessor drains after the pool has moved to the successor
+```
+
+`Supervisor.boot_id` returns the Unix-millisecond timestamp the master sets before its first fork.
+Each child inherits this value and reports it as `boot_id` in the handshake. Because the value is
+shared by a master's children, it distinguishes masters even as worker PIDs change during
+recycling. During a hand-over, the pool can report both masters' `boot_id` values.
+
+This hand-over requires a `unix:` relay; a `host:port` relay has no path to rename. Windows does not
+support `Process.fork` or renaming a socket path, so deploy there by restarting the master.
+
 ### Writing a supervisor yourself
 
 `Volucer::Supervisor.serve` is a convenience, not the contract. What `attach` needs from any

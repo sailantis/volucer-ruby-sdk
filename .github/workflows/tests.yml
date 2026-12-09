@@ -96,6 +96,11 @@ jobs:
           # `test_grpc_end_to_end` is the other half: a real gRPC call, a `protoc`-generated message,
           # and the status read out of the trailer section where gRPC puts it. It is run with the
           # unit suite's files loaded so the shared fixtures resolve.
+          #
+          # `test_end_to_end` carries the two hand-over classes here: `MasterHandoverTest` proves the
+          # SDK's half with two real masters and no server at all, and `HandoverEndToEndTest` drives
+          # `volucer workers restart` over an `attach` pool with a `command`, which is the deployment
+          # the whole mechanism exists for.
           VOLUCER_BIN="$PWD/volucer/target/debug/volucer" \
           VOLUCER_E2E=1 \
           bundle exec ruby -Ilib -Itest -e 'ARGV.each { |f| require File.expand_path(f) }' \

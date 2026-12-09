@@ -8,6 +8,8 @@
 
 require 'minitest/autorun'
 require 'stringio'
+require 'tmpdir'
+require 'fileutils'
 
 require_relative '../lib/volucer'
 
@@ -710,6 +712,197 @@ class RelayResolutionTest < Minitest::Test
     # send the operator looking for a typo in a file that never mentions it.
     ENV[Volucer::RELAY_ENV] = '   '
     assert_nil Volucer::Supervisor.relay(nil)
+  end
+end
+
+class RelayPublicationTest < Minitest::Test
+  # `Supervisor.listen` must never leave the configured path absent, and never delete a live one.
+  #
+  # Two deployment bugs come from doing it the obvious way, and both are hand-over bugs rather
+  # than tidiness. `File.unlink(path)` before the bind means a cold-starting successor deletes
+  # the socket a *running* master owns; an unconditional `File.unlink(path)` on the way out means
+  # a drained predecessor deletes its successor's. The fix in both directions is to bind a
+  # temporary name and `File.rename` it into place, which is atomic and which a live listener
+  # survives -- its inode stays reachable through the descriptors it already holds.
+  #
+  # No `fork` is needed for any of this, only `UNIXServer`, so the class is gated on that rather
+  # than on the platform: the property under test is the rename.
+  def setup
+    @root = Dir.mktmpdir('volucer-listen-')
+    @path = File.join(@root, 'relay.sock')
+    @relay = "unix:#{@path}"
+  end
+
+  def teardown
+    FileUtils.remove_entry(@root)
+  end
+
+  def unix_server_available?
+    defined?(UNIXServer)
+  end
+
+  def test_a_stale_file_is_replaced_rather_than_refused
+    skip 'no UNIXServer on this platform' unless unix_server_available?
+
+    # What a crashed run leaves behind. The old `unlink` existed for this, and the rename has to
+    # keep doing it -- otherwise a supervisor could not restart after a crash.
+    File.write(@path, 'not a socket')
+
+    listener = Volucer::Supervisor.listen(@relay)
+    begin
+      assert File.exist?(@path), 'the relay exists under its configured name'
+      refute File.exist?("#{@path}.#{Process.pid}.new"),
+             'the temporary name it was bound to is gone, so the rename left nothing behind'
+    ensure
+      listener.close
+    end
+  end
+
+  def test_a_successor_publishes_the_same_path_without_disturbing_the_predecessor
+    skip 'no UNIXServer on this platform' unless unix_server_available?
+
+    first = Volucer::Supervisor.listen(@relay)
+    first_inode = File.stat(@path).ino
+
+    # The successor. Same path, and the predecessor's listener stays open -- which is exactly the
+    # shape of a hand-over.
+    second = Volucer::Supervisor.listen(@relay)
+    second_inode = File.stat(@path).ino
+
+    begin
+      refute_equal first_inode, second_inode,
+                   'the successor is a genuinely different socket, not the same node rebound'
+      refute_equal Volucer::Supervisor.inode_of(@relay), first_inode,
+                   'the path leads to the successor now, so a master reading it again sees a change'
+
+      # The path now leads to the successor, and a dial reaches it.
+      dialled = UNIXSocket.new(@path)
+      accepted = second.accept
+      dialled.close
+      accepted.close
+
+      # The predecessor still owns a live listener on its own inode. Nothing was queued on it,
+      # because nothing dialled that inode -- which is why a drain drops no request rather than
+      # merely finishing quickly.
+      assert_nil first.accept_nonblock(exception: false).then { |a| a.is_a?(Symbol) ? nil : a }
+    ensure
+      first.close
+      second.close
+    end
+  end
+
+  def test_closing_a_listener_leaves_the_path_for_whoever_owns_it_next
+    skip 'no UNIXServer on this platform' unless unix_server_available?
+
+    # Only `serve`'s teardown removes the path, and then only while it is still its own. Asserted
+    # separately so the "does it remove the relay" question stays answered in one place: the
+    # hand-over test above asserts the precondition of that rule, not the rule.
+    Volucer::Supervisor.listen(@relay).close
+    assert File.exist?(@path)
+  end
+
+  def test_listening_never_unlinks_the_configured_path
+    skip 'no UNIXServer on this platform' unless unix_server_available?
+
+    # The successor must not delete the socket a *running* predecessor is serving from. Observed
+    # rather than inferred: `File.unlink` is instrumented for the duration of one `listen`, and the
+    # configured path is never among the names passed to it. That is a stronger statement than "the
+    # path exists afterwards", because the unlink and the bind are two syscalls -- a path that is
+    # deleted and immediately rebound exists again, and every dial in between fails with `ENOENT`.
+    # That gap is exactly the defect `rename(2)` removes, and only an assertion about *what was
+    # unlinked* can see it.
+    removed = []
+    original = File.method(:unlink)
+    # `verbose = nil` around the redefinition: `define_singleton_method` warns "method redefined"
+    # because a singleton method is already there, and `rake test` runs with warnings on. The
+    # warning is about Ruby's bookkeeping, not about anything the test asserts.
+    verbose, $VERBOSE = $VERBOSE, nil
+    begin
+      File.define_singleton_method(:unlink) do |target|
+        removed << target.to_s
+        original.call(target)
+      end
+    ensure
+      $VERBOSE = verbose
+    end
+
+    listener =
+      begin
+        Volucer::Supervisor.listen(@relay)
+      ensure
+        # Restored through `define_singleton_method` rather than `remove_method`: `File.unlink` is a
+        # C method defined *on* the singleton, so removing the shadow deletes the original too and
+        # every later `FileUtils.remove_entry` fails with "undefined method 'unlink'". Rebinding the
+        # saved `Method` leaves an equivalent wrapper in place, which is what a later test's own
+        # `define_singleton_method` shadows anyway.
+        verbose, $VERBOSE = $VERBOSE, nil
+        begin
+          File.define_singleton_method(:unlink, original)
+        ensure
+          $VERBOSE = verbose
+        end
+      end
+
+    begin
+      assert File.exist?(@path), 'the relay is published under its configured name'
+    ensure
+      listener.close
+    end
+
+    refute_includes removed, @path,
+                    'the configured path was unlinked during listen(), which is the hand-over gap: ' \
+                    'a successor would delete the socket its predecessor is still serving from'
+    assert_includes removed, "#{@path}.#{Process.pid}.new",
+                    'the temporary name is ours to remove, and a stale one must not block the bind'
+  end
+
+  def test_a_tcp_relay_has_no_inode_and_no_path
+    # nil is the answer that makes the ownership comparison vacuous for `host:port`, where a
+    # successor binds its own socket and the two cannot collide.
+    assert_nil Volucer::Supervisor.inode_of('127.0.0.1:2114')
+  end
+
+  def test_a_vanished_path_reads_as_nil_rather_than_raising
+    # Between a successor's unlink of its temporary name and nobody having renamed yet, the path
+    # can be legitimately absent. Raising there would crash a draining master.
+    assert_nil Volucer::Supervisor.inode_of("unix:#{File.join(@root, 'gone.sock')}")
+  end
+end
+
+class BootIdTest < Minitest::Test
+  # The stamp a master shares with its children, and what an unstamped worker reports.
+  #
+  # `0` is not a boot time and the server is careful not to treat it as one: it reports the slot
+  # as *unknown*. Treating it as a timestamp would make every worker on an SDK that predates the
+  # field look like the oldest in the pool, so a deployment that had never been restarted would
+  # read as one that had.
+  def test_an_unstamped_worker_reports_zero
+    worker = Volucer::Worker.create(StringIO.new(''.b), StringIO.new(+''.b), StringIO.new)
+    assert_equal 0, worker.boot_id
+  end
+
+  def test_the_stamp_happens_once_and_is_a_time_in_the_past
+    before = (Time.now.to_f * 1000).round
+    first = Volucer::Supervisor.__send__(:boot_id_once)
+    second = Volucer::Supervisor.__send__(:boot_id_once)
+    after = (Time.now.to_f * 1000).round
+
+    assert_equal first, second, 'a single master stamps exactly one boot'
+    assert_operator first, :>=, before
+    assert_operator first, :<=, after, 'a time in the past, so two masters can be ordered'
+  end
+
+  def test_the_ack_carries_the_boot_id
+    # The field has to be present in the HELLO_ACK, because an absent one decodes on the server as
+    # zero and is reported as unknown -- so a supervisor that stamped a value but forgot to send
+    # it would look exactly like an SDK too old to have one.
+    channel = Channel.new.hello
+    worker = worker_for(channel)
+    worker.boot_id = 1_763_000_000_123
+    worker.handshake
+
+    ack = channel.of(Volucer::MessageType::HELLO_ACK).first.last
+    assert_equal 1_763_000_000_123, ack['boot_id']
   end
 end
 

@@ -73,38 +73,99 @@ module Volucer
     # How long to wait when every child slot is busy.
     SLOT_BACKOFF = 0.005
 
-    # The filesystem path of a `unix:` relay, or nil for a TCP one.
-    def self.relay_path(relay)
-      relay = relay.strip
-      return nil unless relay.start_with?(UNIX_PREFIX)
-
-      relay[UNIX_PREFIX.length..]
-    end
-
-    # Bind and listen on a relay, removing a stale socket file first.
+    # This master's generation, as unix milliseconds, stamped before its first fork.
     #
-    # A unix socket path is a *file*, and binding one that already exists fails with
-    # `EADDRINUSE` -- so a supervisor restarted after a crash could never come up. Unlinking
-    # first is what every Unix server does, and it is safe here because this process is meant
-    # to be the only listener on that path: a live supervisor would hold the socket, and the
-    # bind would fail rather than two processes sharing one relay.
-    def self.listen(relay)
-      path = relay_path(relay)
-      if path.nil?
-        host, _, port = relay.rpartition(':')
-        listener = TCPServer.new(host.empty? ? '127.0.0.1' : host, Integer(port))
-        listener.setsockopt(Socket::SOL_SOCKET, Socket::SO_REUSEADDR, 1)
-        return listener
+    # Children report it as `boot_id` in `HELLO_ACK`, which is what lets a deployment tell
+    # whether a pool has turned over. `0` means "no master stamped one" -- the honest answer for
+    # a worker volucer spawned itself, and what the server reports as *unknown* rather than as
+    # the oldest boot in the pool.
+    @boot_id = 0
+
+    # The signals this master catches, and the ones its children must get defaults for.
+    SIGNAL_NAMES = %w[TERM INT USR1 USR2 HUP].freeze
+
+    class << self
+      # This process's boot id; `0` until `serve` stamps it.
+      attr_reader :boot_id
+
+      # The filesystem path of a `unix:` relay, or nil for a TCP one.
+      def relay_path(relay)
+        relay = relay.strip
+        return nil unless relay.start_with?(UNIX_PREFIX)
+
+        relay[UNIX_PREFIX.length..]
       end
 
-      begin
-        File.unlink(path)
-      rescue Errno::ENOENT
+      # Bind and listen on a relay, publishing a unix path without a gap.
+      #
+      # A unix socket path is a *file*, and binding one that already exists fails with
+      # `EADDRINUSE` -- so a supervisor restarted after a crash could never come up. Unlinking
+      # first is what every Unix server does, and it is safe here because this process is meant
+      # to be the only listener on that path: a live supervisor would hold the socket, and the
+      # bind would fail rather than two processes sharing one relay.
+      #
+      # **What unlinking first breaks is the hand-over.** A successor that unlinks the configured
+      # path before binding it deletes the socket a *running* predecessor is still serving from,
+      # and every re-dial between the unlink and the bind fails with `ENOENT`. So the socket is
+      # bound under a name unique to this process and then `rename(2)`d onto the configured path,
+      # which is atomic: at no instant is the path absent, and a listener that already held the
+      # path keeps its inode reachable through the descriptors it has open. `serve` compares that
+      # inode afterwards to answer "does the path still lead to me?".
+      def listen(relay)
+        path = relay_path(relay)
+        if path.nil?
+          host, _, port = relay.rpartition(':')
+          listener = TCPServer.new(host.empty? ? '127.0.0.1' : host, Integer(port))
+          listener.setsockopt(Socket::SOL_SOCKET, Socket::SO_REUSEADDR, 1)
+          return listener
+        end
+
+        # Unique per process, so two successors racing cannot collide on it: whichever rename
+        # lands last owns the path, and the loser notices at the next `File.stat` and drains.
+        temporary = "#{path}.#{Process.pid}.new"
+
+        # A leftover from a previous run whose pid has been reused. It is not ours and nothing is
+        # listening on it: a `unix:` bind fails rather than sharing an existing socket.
+        begin
+          File.unlink(temporary)
+        rescue Errno::ENOENT
+          nil
+        end
+
+        server = nil
+        begin
+          server = UNIXServer.new(temporary)
+          File.rename(temporary, path)
+          server
+        rescue StandardError
+          begin
+            server&.close
+            File.unlink(temporary)
+          rescue StandardError
+            nil
+          end
+          raise
+        end
+      end
+
+      # The inode of the relay path, or nil for a TCP relay or a vanished path.
+      #
+      # Compared before and after a hand-over, which is the only way to answer "does the path still
+      # lead to me?" without a lock file and a second protocol.
+      #
+      # **Stat the path, never the descriptor.** `IO#stat` on a bound unix socket answers with the
+      # *sockfs* inode, which is a different number from the inode the filesystem node carries
+      # (measured: 6062584 against 4421 for the same socket). `rename(2)` moves the filesystem node
+      # and leaves its inode alone, so the path's number is the one that survives a hand-over and
+      # the descriptor's is one that never appears on a path at all.
+      def inode_of(relay)
+        path = relay_path(relay)
+        return nil if path.nil?
+
+        File.stat(path).ino
+      rescue SystemCallError
         nil
       end
-
-      server = UNIXServer.new(path)
-      server
     end
 
     # Listen on `relay` and fork one child per accepted connection.
@@ -124,10 +185,14 @@ module Volucer
     # and the assignment exact: volucer closes a slot, the child sees end-of-file and exits,
     # and this loop forks a replacement for the next connection.
     #
-    # The master runs until it is asked to stop. `TERM`/`INT` stop it accepting, close the
-    # listener, remove the socket file, and wait briefly for the children already serving --
+    # The master runs until it is asked to stop. `TERM`/`INT` and `USR2` stop it accepting, close
+    # the listener, remove the socket file, and wait briefly for the children already serving --
     # the graceful half of what a service manager expects. A timeout on `accept` is what makes
     # the stop flag observable without a self-pipe.
+    #
+    # It also stops when a *successor* master renames its own listener over the relay path, which
+    # is what a hand-over is; the predecessor's inode stays reachable for the connections it
+    # already holds, so nothing in flight is dropped.
     # `relay` may be nil, in which case `Volucer::Supervisor.relay` reads `VOLUCER_RELAY_SOCKET`.
     # That is the form a deployment should use: the server reads the same variable for its
     # `relay`, so the address is written once instead of in two files that nothing keeps in sync.
@@ -158,6 +223,21 @@ module Volucer
 
       listener = listen(address)
 
+      # The inode this master published, read the moment the rename made it ours. A TCP relay has no
+      # path and therefore no inode: nil means "this master owns no path", which is also the answer
+      # for a `host:port` relay, where a successor binds its own socket and the two cannot collide.
+      #
+      # Read from the *path*, not from the listener's descriptor: `IO#stat` on a bound unix socket
+      # answers with the sockfs inode, a different number from the one the filesystem node carries,
+      # and only the latter survives `rename(2)` and appears on a path. Nothing can have taken the
+      # path between `listen` returning and this line, because this process is the one that just
+      # renamed onto it.
+      owned = inode_of(address)
+
+      # Stamped before the first fork, so every child inherits this one value and reports it as
+      # the master it came from. See `.boot_id`.
+      boot = boot_id_once
+
       stopping = false
       install_signals { stopping = true }
 
@@ -167,6 +247,21 @@ module Volucer
       begin
         until stopping
           reap(live)
+
+          # **Has a successor taken the path?** A hand-over renames a new listener over the
+          # configured path, which leaves this master's inode reachable only through the
+          # connections it already holds. Nothing can arrive here again, so the honest thing is
+          # to stop accepting and let the children that are already serving finish -- the same
+          # drain a signal asks for, discovered without one.
+          #
+          # Asked here rather than on a timer because this loop already wakes every
+          # `ACCEPT_TIMEOUT`, and asked *after* `reap` so a drained predecessor exits as soon as
+          # its last child does.
+          if !owned.nil? && inode_of(address) != owned
+            warn_line('the relay was taken over by another master; draining')
+            stopping = true
+            next
+          end
 
           if !limit.nil? && live.length >= limit
             sleep SLOT_BACKOFF
@@ -182,7 +277,7 @@ module Volucer
             # were this process's own children.
             live = nil
             listener.close
-            serve_one(connection, handler)
+            serve_one(connection, handler, boot)
           end
 
           # The *master* must close its copy. An inherited descriptor is not reference counted
@@ -196,14 +291,25 @@ module Volucer
         end
       ensure
         listener.close
+
+        # **Only remove the path if it is still ours.** A predecessor that drained because a
+        # successor renamed over the path must leave that path alone: an unconditional
+        # `File.unlink` here deleted the *successor's* socket, and every dial after it failed
+        # with "no such file" -- a hand-over that looked complete and had a broken relay behind
+        # it. The comparison is the whole fix, and it keeps a plain stop working, because a
+        # master that stopped with nobody taking over still owns the path and still removes it.
         path = relay_path(address)
-        if path
+        if path && (owned.nil? || inode_of(address) == owned)
           begin
             File.unlink(path)
           rescue Errno::ENOENT
             nil
           end
         end
+        # Give the children already serving a bounded chance to finish. Bounded because a child
+        # may be mid-request and the service manager will escalate anyway; an unbounded wait
+        # would turn a shutdown into a hang.
+        wait_for(live, timeout: 5.0)
       end
     end
 
@@ -212,14 +318,21 @@ module Volucer
     # No wrapper is needed, unlike Python: a `TCPSocket` already responds to `read` and
     # `write`, which is what the SDK calls.
     #
+    # `boot` is the master's stamp, so what the child reports is the boot it is a copy of rather
+    # than its own start time -- a per-child value would make every recycle look like a
+    # deployment.
+    #
     # `exit!` rather than `exit`, and that is deliberate twice over: normal shutdown would run
     # the master's `at_exit` handlers once per child, and it would flush buffers the master had
     # already written, so every child would write them again -- the classic duplicated-output
     # bug of a forked server.
-    def self.serve_one(connection, handler)
+    def self.serve_one(connection, handler, boot = 0)
       code = 0
       begin
-        Worker.create(connection, connection).run(&handler)
+        restore_signals
+        worker = Worker.create(connection, connection)
+        worker.boot_id = boot
+        worker.run(&handler)
       rescue Exception => e # rubocop:disable Lint/RescueException
         begin
           $stderr.write("[volucer] worker exited: #{e.class}: #{e.message}\n")
@@ -269,16 +382,57 @@ module Volucer
       nil
     end
 
-    # Install the shutdown handler, where the platform allows it.
+    # Install the master's signal handlers, where the platform allows it.
     #
-    # A library started from a non-main thread can still trap signals in Ruby, but the write
-    # to a plain local from a trap handler is only safe because it is a boolean assignment;
-    # a raise from a handler must not escape, so an unsupported signal is tolerated.
+    # `TERM`, `INT` and `USR2` all request a graceful drain, and `USR2` is the one a hand-over
+    # sends: a successor is already listening when it arrives, so the predecessor stops accepting
+    # and lets the children it forked finish. `HUP` and `USR1` are answered with guidance rather
+    # than ignored, because an operator who reaches for them is reaching for the wrong process.
+    #
+    # A library started from a non-main thread can still trap signals in Ruby, but the write to a
+    # plain local from a trap handler is only safe because it is a boolean assignment; a raise
+    # from a handler must not escape, so an unsupported signal is tolerated.
     def self.install_signals(&block)
-      %w[TERM INT].each do |name|
-        Signal.trap(name, &block)
-      rescue ArgumentError, StandardError
-        nil
+      %w[TERM INT USR2].each do |name|
+        begin
+          Signal.trap(name, &block)
+        rescue ArgumentError, StandardError
+          nil
+        end
+      end
+
+      [['HUP', 'no configuration to reload; send USR2 to hand over to a new master'],
+       ['USR1', 'the access log belongs to volucer, which reopens it on HUP']]
+        .each do |name, advice|
+        begin
+          Signal.trap(name) { warn_line("#{name} ignored: #{advice}") }
+        rescue ArgumentError, StandardError
+          nil
+        end
+      end
+    end
+
+    # Give the child default dispositions for every signal the master catches.
+    #
+    # Every one of them, not only the three that stop it: a child that inherited the master's
+    # `HUP` handler -- which only prints a message and returns -- would ignore a signal aimed at
+    # the process group and outlive the master that is supposed to be its parent.
+    def self.restore_signals
+      SIGNAL_NAMES.each do |name|
+        begin
+          Signal.trap(name, 'DEFAULT')
+        rescue ArgumentError, StandardError
+          nil
+        end
+      end
+    end
+
+    # Give the children already serving a bounded chance to finish.
+    def self.wait_for(live, timeout:)
+      deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
+      while !live.empty? && Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+        reap(live)
+        sleep SLOT_BACKOFF unless live.empty?
       end
     end
 
@@ -288,12 +442,24 @@ module Volucer
     # it goes to stderr because stdout is the protocol channel.
     def self.announce(relay, children)
       cap = children.nil? ? 'no child cap' : "#{children} children at most"
-      $stderr.write("[volucer] listening on #{relay} (#{cap})\n")
+      warn_line("listening on #{relay} (#{cap})")
+    end
+
+    # One diagnostic line on stderr, where a write failure is not itself a failure.
+    def self.warn_line(message)
+      $stderr.write("[volucer] #{message}\n")
       $stderr.flush
     rescue StandardError
       nil
     end
 
-    private_class_method :serve_one, :accept_with_timeout, :reap, :install_signals, :announce
+    # Stamp the boot id if this is the first call, and return it.
+    def self.boot_id_once
+      @boot_id = (Time.now.to_f * 1000).round if @boot_id.zero?
+      @boot_id
+    end
+
+    private_class_method :serve_one, :accept_with_timeout, :reap, :install_signals, :announce,
+                         :restore_signals, :wait_for, :warn_line, :boot_id_once
   end
 end
