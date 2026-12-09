@@ -68,26 +68,21 @@ jobs:
       - name: Install the server's build dependencies
         run: sudo apt-get update && sudo apt-get install -y nasm cmake build-essential
 
-      # The gRPC end-to-end test calls a service whose messages `protoc` generates, so the job needs
-      # the compiler. The gem itself still needs no codec -- this is the application's dependency,
-      # which is the distinction `examples/serve_grpc.rb` documents.
-      - name: Install protoc
+      # **`examples/grpc_pb.rb` is committed, not generated here.** Ruby's generated file is a
+      # descriptor literal with no runtime dependency and no `protoc` version to match, so committing
+      # it is safe -- unlike the Python SDK, whose generated module pins a gencode version that
+      # refuses to load on an older runtime.
+      #
+      # Regenerating it in CI would in fact break: the distribution's `protoc` is far older than the
+      # `google-protobuf` gem, and emits `DescriptorPool#build`, which 4.x removed. The committed file
+      # uses `add_serialized_file`, which every 4.x gem has. It is checked here so a stale commit
+      # fails loudly instead of skipping.
+      - name: Check the committed messages are loadable
         run: |
-          sudo apt-get install -y protobuf-compiler
-          protoc --version
-
-      # `--ruby_out` writes to `<out>/<proto's own path>`, so the output lands under
-      # `examples/examples/` and has to be moved. Doing it explicitly is what keeps a silent
-      # no-op from turning into a skip.
-      - name: Generate the example's messages
-        run: |
-          mkdir -p examples/gen
-          protoc --ruby_out=examples/gen examples/grpc.proto
-          cp examples/gen/examples/grpc_pb.rb examples/grpc_pb.rb
-          test -s examples/grpc_pb.rb || {
-            echo "protoc produced no messages, so the gRPC tests would skip"
-            exit 1
-          }
+          bundle exec ruby -Ilib -e "require 'google/protobuf'; require_relative 'examples/grpc_pb'; \
+            sd = Google::Protobuf::DescriptorPool.generated_pool.lookup('greeter.v1.Greeter'); \
+            abort('greeter.v1.Greeter is not in the committed descriptor') unless sd; \
+            puts sd.map(&:name).inspect"
 
       - name: Build the server
         run: cargo build --manifest-path volucer/Cargo.toml
