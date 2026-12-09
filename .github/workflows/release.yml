@@ -48,3 +48,41 @@ jobs:
 
       - name: Release
         uses: rubygems/release-gem@v1
+
+  # The GitHub Release, created **after** the gems were pushed, so a release page never
+  # points at a version the index does not have.
+  #
+  # A separate job because creating a release needs `contents: write`, and the job that
+  # holds the RubyGems push token has no business writing anything else.
+  #
+  # The body is read from CHANGELOG.md rather than written here, which is the point:
+  # 0.3.0 was published while its entry was still under `## [Unreleased]`, so a
+  # hand-written body would have described nothing. A release whose notes are generated
+  # from the changelog cannot describe a version the changelog does not document — and
+  # if the section is missing, `release-notes.py` fails instead of posting an empty page.
+  #
+  # `--verify-tag` is deliberately absent here, unlike the Python workflow: this job's
+  # `checkout` has `persist-credentials: false` and the tag was pushed by the release
+  # action, so it exists on the remote but not in a local ref. Without the flag, `gh`
+  # resolves the tag over the API and the release still points at the pushed commit.
+  github-release:
+    name: Create the GitHub Release
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      # Needed to create the release, and for `gh` to read the tag over the API.
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # `--generate-notes` is deliberately absent. It builds a list of commits from the
+      # previous tag, which is a different thing from what the changelog says shipped,
+      # and the two would then disagree on the same page.
+      - name: Create the release from the changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 .github/scripts/release-notes.py "$GITHUB_REF_NAME" > release-notes.md
+          gh release create "$GITHUB_REF_NAME" \
+            --title "${GITHUB_REF_NAME#v}" \
+            --notes-file release-notes.md
