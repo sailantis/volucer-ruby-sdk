@@ -33,3 +33,14 @@ gem 'minitest', '< 6'
 # under bundler — the suite still passes, which is exactly why it is listed here: the Gemfile
 # should exercise the code that actually runs in a deployment, not its fallback.
 gem 'fiddle', platforms: :windows
+
+# The gRPC tests, and only them. The gem itself declares no runtime dependency, because a worker
+# that serves pages needs no codec -- but `bundle exec rake test` must be able to see this one or
+# every gRPC test would skip, and a skipping test is the same green as a passing one. That is the
+# same failure the release workflow already hit with `minitest`, so it is listed here rather than
+# assumed to be reachable.
+#
+# Pinned below 4.36 for that same reason: 4.36.0 raised its floor to Ruby 3.2, CI still covers 3.1,
+# and Ruby 3.1's bundled Bundler does not consider `required_ruby_version` during resolution -- so
+# an unconstrained entry resolves 4.36 there and then fails to install.
+gem 'google-protobuf', '< 4.36'

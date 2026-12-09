@@ -24,6 +24,14 @@ require_relative 'volucer/version'
 require_relative 'volucer/protocol'
 require_relative 'volucer/message'
 require_relative 'volucer/grpc'
+# The status module defines the constants `grpc.rb`'s own class reads, and the dispatcher needs
+# both plus the framer and the context -- so these come after `grpc.rb` and before anything that
+# answers a call.
+require_relative 'volucer/grpc/status'
+require_relative 'volucer/grpc/framer'
+require_relative 'volucer/grpc/context'
+require_relative 'volucer/grpc/dispatcher'
+require_relative 'volucer/grpc/registry'
 require_relative 'volucer/rpc'
 require_relative 'volucer/services'
 require_relative 'volucer/worker'

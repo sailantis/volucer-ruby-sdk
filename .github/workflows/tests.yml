@@ -48,6 +48,12 @@ jobs:
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: '3.3'
+          # The `test` job has this; this one did not, and it now runs `bundle exec` too -- so
+          # Bundler would resolve the Gemfile from scratch and then fail with GemNotFound for
+          # every gem in it, `google-protobuf` included. It also matters beyond Bundler: the
+          # worker this job spawns does `require 'google/protobuf'` in a plain Ruby, which fails
+          # the same way when the gem was never installed.
+          bundler-cache: true
 
       # The end-to-end suite drives a real server, and VOLUCER_E2E=1 is what makes it fail
       # rather than skip — the same convention the server's own suites and the other SDKs use.
@@ -62,6 +68,27 @@ jobs:
       - name: Install the server's build dependencies
         run: sudo apt-get update && sudo apt-get install -y nasm cmake build-essential
 
+      # The gRPC end-to-end test calls a service whose messages `protoc` generates, so the job needs
+      # the compiler. The gem itself still needs no codec -- this is the application's dependency,
+      # which is the distinction `examples/serve_grpc.rb` documents.
+      - name: Install protoc
+        run: |
+          sudo apt-get install -y protobuf-compiler
+          protoc --version
+
+      # `--ruby_out` writes to `<out>/<proto's own path>`, so the output lands under
+      # `examples/examples/` and has to be moved. Doing it explicitly is what keeps a silent
+      # no-op from turning into a skip.
+      - name: Generate the example's messages
+        run: |
+          mkdir -p examples/gen
+          protoc --ruby_out=examples/gen examples/grpc.proto
+          cp examples/gen/examples/grpc_pb.rb examples/grpc_pb.rb
+          test -s examples/grpc_pb.rb || {
+            echo "protoc produced no messages, so the gRPC tests would skip"
+            exit 1
+          }
+
       - name: Build the server
         run: cargo build --manifest-path volucer/Cargo.toml
 
@@ -71,6 +98,10 @@ jobs:
             echo "the server did not build, so there is nothing for the suite to talk to"
             exit 1
           }
+          # `test_grpc_end_to_end` is the other half: a real gRPC call, a `protoc`-generated message,
+          # and the status read out of the trailer section where gRPC puts it. It is run with the
+          # unit suite's files loaded so the shared fixtures resolve.
           VOLUCER_BIN="$PWD/volucer/target/debug/volucer" \
           VOLUCER_E2E=1 \
-          ruby -Ilib -Itest test/test_end_to_end.rb
+          bundle exec ruby -Ilib -Itest -e 'ARGV.each { |f| require File.expand_path(f) }' \
+            test/test_end_to_end.rb test/test_grpc_end_to_end.rb

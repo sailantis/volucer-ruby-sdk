@@ -54,3 +54,7 @@ build-iPhoneSimulator/
 
 # Used by RuboCop. Remote config files pulled in from inherit_from directive.
 # .rubocop-https?--*
+
+# `gem install` and `bundle exec rake test` both produce this, and the gem must build from what
+# is committed rather than from whatever a developer happens to have resolved locally.
+Gemfile.lock

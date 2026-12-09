@@ -352,6 +352,26 @@ module Volucer
       @grpc_handler = handler
     end
 
+    # Serve a gRPC dispatcher, and nothing else.
+    #
+    # The shortcut for a worker that only speaks gRPC -- `on_grpc` followed by `run`, where the HTTP
+    # block says by name that it has no routes rather than leaving the caller to invent one. A worker
+    # that serves both calls the two halves separately:
+    #
+    #   worker.on_grpc { |request, _worker| dispatcher.handle(request) }
+    #   worker.run(&serve_page)
+    def grpc(dispatcher)
+      on_grpc { |request, _worker| dispatcher.handle(request) }
+
+      run do |request, _worker|
+        Response.text(
+          "this worker serves gRPC calls; an HTTP request reached it because its backend has no " \
+          "HTTP route and this process has no HTTP handler\n",
+          404
+        )
+      end
+    end
+
     # Register the block a WebSocket event reaches, **without** starting the loop.
     #
     # The sibling of `on_call` and `on_grpc`, and it exists for the same reason: a worker that serves
@@ -551,21 +571,43 @@ module Volucer
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       app_status = 0
 
+      # Asked **once**, before anything can fail, and reused in the rescue below. Re-asking there would
+      # re-run the very predicate that may have raised -- `grpc?` reads a header, and a header that is
+      # not a valid encoding used to make that question itself throw, so the failure path answered by
+      # throwing a second exception out of `run` and killing the worker.
+      is_grpc = request.grpc?
+
       begin
-        result =
-          if request.grpc? && @grpc_handler
-            @grpc_handler.call(request, self)
+        response =
+          if is_grpc
+            # **A call branches once, by media type, and never falls through to the HTTP handler.**
+            # A page handler that happened to answer 200 would otherwise answer a gRPC call with a
+            # page the client cannot decode, and the server would report the missing status as
+            # INTERNAL -- a handler bug disguised as a transport failure.
+            if @grpc_handler
+              normalise_grpc(@grpc_handler.call(request, self))
+            else
+              # A call the worker registered no handler for is UNIMPLEMENTED rather than a 500: a
+              # method the application does not implement is one it is entitled to refuse.
+              GrpcResponse.fail(Grpc::UNIMPLEMENTED, 'this worker registered no gRPC handler').to_response
+            end
           elsif @http_handler
-            @http_handler.call(request, self)
+            normalise(@http_handler.call(request, self))
           else
-            # A gRPC call with no gRPC handler is UNIMPLEMENTED rather than a 500: a method
-            # the application does not implement is one it is entitled to refuse.
             Response.text("Not Implemented\n", 501)
           end
-        response = normalise(result)
       rescue StandardError => e
         diagnose("uncaught #{e.class} while serving #{request.uri}: #{e.message}")
-        response = Response.text("Internal Server Error\n", 500)
+        # **A gRPC failure is still a 200.** The outcome lives in the trailers, so answering 500
+        # would make the server report INTERNAL for a call whose status it can no longer read -- and
+        # the client would be told the transport failed, not the call. The exception message is not
+        # forwarded: it is as likely to hold a connection string as an explanation.
+        response =
+          if is_grpc
+            GrpcResponse.fail(Grpc::INTERNAL, 'the application failed while serving this call').to_response
+          else
+            Response.text("Internal Server Error\n", 500)
+          end
         app_status = 1
       end
 
@@ -849,6 +891,8 @@ module Volucer
       case result
       when Response
         result
+      when GrpcResponse
+        result.to_response
       when Array
         status, headers, body = result
         text = body.respond_to?(:each) ? body.each_with_object(+'') { |chunk, out| out << chunk } : body.to_s
@@ -861,6 +905,29 @@ module Volucer
         raise ProtocolError,
               'a worker block must return a Response, a String, a [status, headers, body] ' \
               "array or nil, got #{result.class}"
+      end
+    end
+
+    # Turn whatever a gRPC handler returned into the response a client can read.
+    #
+    # The same three shapes PHP and Python accept, and for the same reasons: `nil` is a **successful**
+    # call with no message rather than an empty page, a `String` is the framed payload, and a
+    # `GrpcResponse` is taken as given. Anything else is refused rather than coerced -- there is no
+    # honest status to invent for a handler that returned a Hash, and a reply with no `grpc-status` is
+    # what the server reports as INTERNAL anyway, so the failure is named here where a diagnostic can
+    # say which handler it was.
+    def normalise_grpc(result)
+      case result
+      when GrpcResponse
+        result.to_response
+      when nil
+        GrpcResponse.ok.to_response
+      when String
+        GrpcResponse.message(result.b).to_response
+      else
+        raise ProtocolError,
+              'a gRPC handler must return a GrpcResponse, a String or nil, got ' \
+              "#{result.class}"
       end
     end
 

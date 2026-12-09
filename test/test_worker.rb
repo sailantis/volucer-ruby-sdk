@@ -622,7 +622,7 @@ class WebSocketTest < Minitest::Test
     assert_equal 7, calls[0]['params']['connection']
     assert_equal 'lobby', calls[1]['params']['channel']
     assert_equal 7, calls[1]['params']['except'], 'the sender is skipped'
-    assert_equal Base64.strict_encode64('news'), calls[1]['params']['data']
+    assert_equal ['news'].pack('m0'), calls[1]['params']['data']
     assert_equal 1008, calls[2]['params']['code'], 'a refusal is code 1008'
   end
 end

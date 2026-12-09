@@ -142,6 +142,10 @@ No runtime dependencies beyond the standard library, deliberately: a worker SDK 
 before an application's own gems are known to work, and a dependency here is a failure mode
 unrelated to the protocol.
 
+The one exception is opt-in and never loaded unless you use it: **gRPC needs `google-protobuf`**,
+because a dispatcher reads its schema from the descriptor the generated file registers. A worker that
+serves pages only needs nothing beyond the standard library, and the suite passes with the gem absent.
+
 ## A worker, in three lines
 
 Any Rack application works, including a Rails app:
@@ -401,6 +405,7 @@ method on a class you control — if you want to feed it `jemalloc`'s numbers or
 | `CONTROL` | Answered by the SDK; `drain` and `shutdown` stop the loop |
 | `PING` / `PONG` | Answered by the SDK |
 | A WebSocket event | `Worker#on_websocket { }`, or `Worker#serve_websocket { }` for a worker serving only sockets; see below |
+| A gRPC call (a `REQUEST` by content type) | `Worker#on_grpc { }`, or `Worker#grpc(dispatcher)` for a worker serving only calls; see below |
 
 `Worker#recycle` asks to be replaced after the current request, reported as
 `keep_alive = false` in `END`.
@@ -479,19 +484,129 @@ The backend's `services` must include `websocket` to grant access.
 
 ## gRPC
 
-A gRPC call arrives as an ordinary `REQUEST` whose `content-type` is `application/grpc…`, and
-its outcome travels in the reply's trailer section rather than in the HTTP status. The gem
-exposes that as `Volucer::GrpcResponse`:
+A gRPC call arrives as a `REQUEST` with a `content-type` beginning with `application/grpc`. Its status
+is returned in the response trailers rather than the HTTP status. Volucer routes the
+`/pkg.Service/Method` path and passes the framed message to the worker, then places the worker's
+`grpc-status` header in the response trailers. The application defines the schema; the gem provides the
+transport.
+
+### Where the schema comes from
+
+**The descriptor, not the method signature.** Ruby cannot answer "what class is this parameter":
+`Method#parameters` returns names and no types, `Method#return_type` does not exist, and reading the
+AST raises on Ruby 4. That is not a problem here, because `protoc --ruby_out` emits **messages only** --
+there is no `--grpc-ruby_out`, no generated service class and no client stub. The one place Ruby keeps
+the service contract is the `ServiceDescriptor` the generated file registers in the global pool:
+
+```ruby
+pool.lookup('greeter.v1.Greeter')
+  # SayHello : greeter.v1.HelloRequest -> greeter.v1.HelloReply
+```
+
+So registration names the service and the schema supplies the method types. The `.proto` stays the
+single source of truth, and a method the schema does not declare -- or a misspelling -- is caught at
+registration rather than at the first call it receives.
+
+### Registering services
+
+A service is an ordinary class with one method per RPC, named after it in **snake_case**: `SayHello`
+is `say_hello`. Nothing is declared twice:
+
+```ruby
+require 'google/protobuf'
+require_relative 'greeter_pb'
+
+class GreeterService
+  def say_hello(ctx, request)
+    raise Volucer::Grpc::GrpcStatusException.invalid_argument('name required') if request.name.empty?
+
+    trace = ctx.metadata_value('x-trace-id') || 'none'
+    Greeter::V1::HelloReply.new(message: "Hello #{request.name} (trace=#{trace})")
+  end
+
+  # Not in the `.proto`, so never dispatched -- a method the schema does not declare is not an RPC.
+  def helper = :ignored
+end
+
+dispatcher = Volucer::Grpc::ServiceDispatcher.new(resolver: ->(klass) { klass.new })
+dispatcher.service('greeter.v1.Greeter', GreeterService)
+
+Volucer::Worker.connect.grpc(dispatcher)
+```
+
+`ServiceDispatcher` takes two seams, and they are the reason it lives in the gem rather than in each
+framework integration:
+
+- **`resolver`** builds a handler instance from a class, so an integration passes its container and gets
+  injection exactly like a controller. Handlers are resolved once, at registration.
+- **`report`** receives unexpected failures, with `(message, exception)`. A gRPC client reads only a
+  status code, so without it a failure would leave no trace anywhere.
+
+Implementing a subset of the schema is allowed: a method the handler does not define answers
+`UNIMPLEMENTED` by name.
+
+**`google-protobuf` is required for gRPC, and only for gRPC.** The gem declares no runtime dependency,
+because a worker that serves pages needs no codec -- but a dispatcher reads its schema from the
+descriptor, so an application without the library cannot register services. It raises at registration
+and says so, rather than failing at the first call.
+
+### Registration from a file
+
+`grpc_services.rb` in the project root can hold the registrations instead, which is what a framework
+integration uses. The file evaluates to a callable:
+
+```ruby
+# grpc_services.rb
+require_relative 'greeter_service'
+
+->(rpc) { rpc.service('greeter.v1.Greeter', GreeterService) }
+```
+
+```ruby
+dispatcher = Volucer::Grpc.load(
+  Volucer::Grpc::ServiceDispatcher.new(resolver: ->(klass) { klass.new }),
+  project_root
+)
+```
+
+If the file is absent, `load` returns the dispatcher unchanged; calls to unregistered services then
+receive `UNIMPLEMENTED`. This lets a worker serving both protocols run without a registration file. If
+the file exists but does not evaluate to a callable, loading fails at startup.
+
+### Outcomes
+
+A handler sets the status returned to the client by raising `Volucer::Grpc::GrpcStatusException`. Other
+exceptions are reported through `report` and mapped to `INTERNAL`; their messages are not included in
+the response:
+
+```ruby
+raise Volucer::Grpc::GrpcStatusException.permission_denied('not your tenant')
+raise Volucer::Grpc::GrpcStatusException.not_found('no such key')
+```
+
+Each of the 17 status codes has a constructor, and the constants are on `Volucer::Grpc` when building a
+`GrpcResponse` directly. The dispatcher answers unregistered services or methods with `UNIMPLEMENTED`
+(including the registered names) and bodies that are not exactly one framed message with
+`INVALID_ARGUMENT`. A failed call still uses HTTP 200; its outcome is in the trailers.
+
+### Serving calls by hand
+
+Use `Worker#on_grpc` when a block builds its own replies. Here the application frames the reply and
+passes the bytes to `GrpcResponse`:
 
 ```ruby
 worker = Volucer::Worker.connect
-worker.on_grpc { |request, _worker| Volucer::GrpcResponse.message(encode_reply(request)) }
-worker.run { |request, _worker| handle(request) }
+worker.on_grpc { |request, _worker| Volucer::GrpcResponse.message(Volucer::Grpc.frame(reply.to_proto)) }
+worker.run(&serve_page)
 ```
 
-`GrpcResponse.message(payload)` takes the **framed bytes** — the compression flag and the
-big-endian length included. This gem does not ship a protobuf encoder, because doing so would
-put a schema in the transport.
+`Grpc.frame` and `Grpc.unframe` are the framing: one compression-flag byte and a big-endian length.
+
+### A complete example
+
+`examples/grpc.proto`, `examples/serve_grpc.rb` and `examples/grpc_client.rb` are the whole path with
+nothing invented: `protoc` output, a real service, and a client that reads the status out of the trailer
+section where gRPC puts it. The backend TOML is in `examples/serve_grpc.rb`.
 
 ## Tests
 

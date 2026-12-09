@@ -9,7 +9,72 @@ as unreleased is not installed by anyone until the tag exists.
 
 ## [Unreleased]
 
+Available from RubyGems when this version is tagged. A **minor** release: new public API, and nothing an
+existing worker application depends on changes.
+
 ### Added
+
+- **gRPC services.** `Volucer::Grpc::ServiceDispatcher` registers services by their gRPC name and
+  answers calls: it unframes the request, decodes it into the message class the schema names, frames the
+  reply, and maps a failure to a status code. A handler is an ordinary class with one method per RPC,
+  named after it in snake_case; it implements no interface, because `protoc --ruby_out` emits messages
+  only and there is no generated service class to implement.
+
+  **The schema comes from the descriptor, not the method signature.** Ruby cannot answer "what class is
+  this parameter" -- `Method#parameters` carries no types and `Method#return_type` does not exist -- so
+  the method table is read from the `ServiceDescriptor` the generated file registers. The `.proto` stays
+  the single source of truth, and a method the schema does not declare is caught at registration rather
+  than at the first call. Implementing a subset is allowed; the rest answer `UNIMPLEMENTED` by name.
+
+  `Volucer::Grpc::Context` carries call metadata (client headers without the HTTP envelope), the peer
+  address, cookies, the TLS state, and a values bag for wrappers. `Volucer::Grpc::GrpcStatusException`
+  raises any of the 17 codes by name. Handlers are resolved once, at registration, through a `resolver`,
+  so a framework integration can pass its container.
+
+  `google-protobuf` is required for this and nothing else; it is not a runtime dependency of the gem.
+
+- **`Volucer::Grpc.load()` reads `grpc_services.rb`.** Registering services is the one part of a gRPC
+  worker that has nothing to do with a framework, so the loader lives in the gem rather than being
+  copied into each integration. A project with no file gets its dispatcher back unchanged; a file that
+  exists but does not evaluate to a callable is refused at startup.
+
+- **`Volucer::Grpc.frame` and `Volucer::Grpc.unframe`** are the wire framing, for a handler that builds
+  its own replies.
+
+- **`Worker#grpc(dispatcher)`** serves a dispatcher and nothing else, the counterpart of `on_grpc` plus
+  `run` for a worker that also serves pages.
+
+- **`Request#grpc_method` and `Request#cookies`.** The first validates a call path
+  (`/pkg.Service/Method`, two dot-separated protobuf identifiers) before any query text is stripped, so
+  a query string cannot make an invalid path look valid. The second is what a handler reads a session
+  from, since a worker has no CGI environment.
+
+- **`examples/grpc.proto`, `examples/serve_grpc.rb` and `examples/grpc_client.rb`** are the whole path:
+  `protoc` output, a real service, and a client that reads the status out of the trailer section where
+  gRPC puts it.
+
+- **`test/test_grpc_end_to_end.rb`** drives a real gRPC call against the real server with a
+  `protoc`-generated message, and asserts the status arrives in the trailers.
+
+### Fixed
+
+- **`GrpcResponse` is accepted as a handler's return value.** `on_grpc` was registering a block whose
+  result the normaliser rejected, so the README's example raised `ProtocolError` on the first call.
+  A call now has its own normaliser: `GrpcResponse` is taken as given, a `String` is the framed payload,
+  and `nil` is a **successful** call with no message -- the opposite of what `nil` means for a page.
+
+- **A failed gRPC call is no longer an HTTP 500.** The loop's exception path answered
+  `Internal Server Error` for every request, including a call whose outcome belongs in the trailers and
+  must be 200. A gRPC failure is now `INTERNAL` with the reason withheld; only an HTTP request still
+  gets a 500.
+
+- **A gRPC call never falls through to the HTTP block.** A page handler that happened to answer 200
+  would have answered a call with a page the client cannot decode, which the server reports as
+  `INTERNAL` -- an application bug disguised as a transport failure.
+
+- **`base64` is no longer required.** It stopped being a default gem in Ruby 3.4, so `require 'base64'`
+  failed under bundler on a modern Ruby and the suite could not run at all. The two call sites use
+  `Array#pack('m0')`, which is what `services.rb` already did for the same reason.
 
 - **Server-owned WebSockets.** `Worker#serve_websocket { }` serves sockets on `worker` and `attach`
   backends; `Worker#on_websocket { }` registers a block so a worker can serve pages and sockets. Events

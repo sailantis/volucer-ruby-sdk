@@ -499,7 +499,7 @@ class RpcTest < Minitest::Test
       assert_equal 'websocket.send', name
       assert_equal 42, params['connection']
       assert_equal true, params['binary']
-      assert_equal Base64.strict_encode64("\x00\x01".b), params['data'],
+      assert_equal ["\x00\x01".b].pack("m0"), params["data"],
                    'the payload is base64, so bytes survive JSON'
     end
 

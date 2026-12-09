@@ -6,7 +6,6 @@
 # Ruby web stack and none of them owns the wire. `Volucer::Rack.env` turns a Request into a
 # Rack environment; a framework adapter is that environment, not these objects.
 
-require 'base64'
 require 'json'
 require 'uri'
 
@@ -206,9 +205,13 @@ module Volucer
     end
 
     # Base64 of a payload, which is how a frame's bytes travel in a JSON parameter.
+    #
+    # `Array#pack('m0')` rather than the `base64` library: that stopped being a default gem in
+    # Ruby 3.4, so requiring it fails under bundler on a modern Ruby -- which is why `services.rb`
+    # already does it this way. `m0` is the strict, padded form, so the two agree exactly.
     def self.encode(payload)
       raw = payload.is_a?(String) ? payload.b : payload.to_s.b
-      Base64.strict_encode64(raw)
+      [raw].pack('m0')
     end
   end
 
@@ -279,17 +282,94 @@ module Volucer
       header('content-type')
     end
 
+    # The cookies the client sent.
+    #
+    # A worker has no CGI environment, so an application reading a session off a request needs this
+    # rather than a superglobal. A repeated name keeps the first value, which is what a CGI
+    # environment would have done.
+    def cookies
+      raw = header('cookie')
+      return {} if raw.nil? || raw.empty?
+
+      raw.split(';').each_with_object({}) do |pair, found|
+        name, separator, value = pair.partition('=')
+        next if separator.empty?
+
+        name = decode_component(name.strip)
+        next if name.empty? || found.key?(name)
+
+        found[name] = decode_component(value)
+      end
+    end
+
+    # Percent-decode a cookie component, keeping the raw text when it is not valid.
+    #
+    # `%` is a legal cookie-octet, and `URI.decode_www_form_component` raises on one that is not
+    # followed by two hex digits -- so a client sending `theme=100%` would otherwise make every call
+    # that reads a session fail. PHP's `urldecode` and Python's `unquote` both leave such text alone,
+    # which is the behaviour the other SDKs already have.
+    def decode_component(text)
+      URI.decode_www_form_component(text)
+    rescue ArgumentError
+      text
+    end
+
+    # The gRPC `[service, method]` from `/service/method`, or nil if the path is not one.
+    #
+    # An absolute-form target (`http://host/pkg.Service/Method`) is reduced to its path first, because
+    # a proxy may forward one. Everything after the path is **kept**, deliberately: gRPC addresses a
+    # method by its path alone, so a query string is not part of a call, and
+    # `/pkg.Service/Method?x=1` is refused rather than silently tolerated -- `?` is not a byte a
+    # protobuf identifier may contain, so the strict identifier rule already covers it.
+    #
+    # A call path is exactly two segments, and both must be dot-separated protobuf identifiers --
+    # case-sensitive, `[A-Za-z_][A-Za-z0-9_]*` per part. The server only routes well-formed paths to a
+    # worker, so a failure here is a client that built the path wrong, and the dispatcher answers
+    # `INVALID_ARGUMENT` rather than guessing.
+    def grpc_method
+      return nil unless @uri.valid_encoding?
+
+      path = (@uri.include?('://') ? URI.parse(@uri).path.to_s : @uri).to_s
+      return nil unless path.valid_encoding? && path.start_with?('/')
+
+      service, separator, method = path[1..].partition('/')
+      return nil if separator.empty? || method.empty? || method.include?('/')
+      return nil unless proto_name?(service) && proto_name?(method)
+
+      [service, method]
+    rescue URI::InvalidURIError, ArgumentError, Encoding::CompatibilityError
+      # A target that is not a valid encoding is not a call path, and asking the question must not
+      # raise: `handle` is documented never to, and a request that arrives as arbitrary bytes is
+      # exactly what a hostile client sends.
+      nil
+    end
+
     # Whether this request is a gRPC call.
     #
     # The media type decides, on both sides of the channel — see `docs/worker-protocol.md`.
     # A worker that serves both HTTP routes and gRPC services is the ordinary shape, so this
     # is the question an adapter asks rather than something the loop decides for it.
     def grpc?
-      media_type = (content_type || '').strip.downcase
+      # `strip` raises on a header value that is not a valid encoding, and `serve`'s failure path asks
+      # this question again -- so an answer that cannot be computed is `false` rather than an
+      # exception, both here and there.
+      media_type = (content_type || '').to_s
+      return false unless media_type.valid_encoding?
+
+      media_type = media_type.strip.downcase
       return false unless media_type.start_with?('application/grpc')
 
       rest = media_type['application/grpc'.length..] || ''
       rest.empty? || [';', '+', '-'].include?(rest[0])
+    end
+
+    private
+
+    # Whether a dot-separated name contains valid, case-sensitive protobuf identifiers.
+    def proto_name?(name)
+      return false if name.nil? || name.empty?
+
+      name.split('.').all? { |part| part.match?(/\A[A-Za-z_][A-Za-z0-9_]*\z/) }
     end
   end
 

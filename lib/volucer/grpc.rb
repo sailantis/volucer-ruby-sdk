@@ -79,5 +79,20 @@ module Volucer
     def status_name
       NAMES.fetch(@status, '')
     end
+
+    # The protocol response that carries this outcome.
+    #
+    # A gRPC reply is a RESPONSE head with three unusual properties, and they are the reason this
+    # method exists rather than a caller building one: the HTTP status is always 200 (the outcome is in
+    # `grpc-status`, which the server moves into the trailers), the content type is the call's rather
+    # than the application's, and `grpc-message` is **absent** when there is no reason -- an empty one
+    # and an absent one mean the same thing to a client, and only one of them is true of a call that
+    # has nothing to say.
+    def to_response
+      headers = [['Content-Type', @content_type], ['grpc-status', @status.to_s]]
+      headers << ['grpc-message', @reason] unless @reason.empty?
+
+      Volucer::Response.new(200, headers, @payload)
+    end
   end
 end
