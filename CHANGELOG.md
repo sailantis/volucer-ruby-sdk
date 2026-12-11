@@ -9,7 +9,14 @@ as unreleased is not installed by anyone until the tag exists.
 
 ## [Unreleased]
 
-Nothing yet.
+### Changed
+
+- **A response's headers are no longer converted twice.** `Rack.handler` normalised a Rack
+  response into `[[name, value], ...]` String pairs, and `Worker#respond` then mapped that list
+  again — one array allocation and two `to_s` calls per field, on a list that could not have
+  changed. `Worker#wire_headers` now recognises a list already in wire shape and hands it over as
+  it is, falling back to the map for a `Response` an application built itself. No wire change: the
+  frames are byte-identical, which the existing suite's 201 tests confirm.
 
 ## [0.4.0] - 2026-12-09
 

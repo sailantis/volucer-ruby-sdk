@@ -733,7 +733,7 @@ module Volucer
 
       send_json(MessageType::RESPONSE, @request_id, {
                   'status' => response.status,
-                  'headers' => response.headers.map { |name, value| [name.to_s, value.to_s] },
+                  'headers' => wire_headers(response.headers),
                   'body_len' => body.bytesize
                 })
 
@@ -970,6 +970,24 @@ module Volucer
         end
       end
       collected
+    end
+
+    # The header list as the wire needs it: `[[name, value], ...]`, every element a String.
+    #
+    # **Skips the second pass when the list is already in that shape**, which is the common case:
+    # `normalise_headers` builds String pairs from a Rack response, so mapping them again in
+    # `respond` was one allocation and two `to_s` calls per field for a list that could not
+    # change. A `Response` built directly by an application is the case the `map` still covers,
+    # and a lazy pass is the right default there because that list is the caller's.
+    def wire_headers(headers)
+      return [] unless headers.respond_to?(:each)
+
+      already = headers.all? do |pair|
+        pair.is_a?(Array) && pair.length == 2 && pair[0].is_a?(String) && pair[1].is_a?(String)
+      end
+      return headers if already
+
+      headers.map { |name, value| [name.to_s, value.to_s] }
     end
   end
 
