@@ -10,6 +10,17 @@ require 'json'
 require 'uri'
 
 module Volucer
+  # One field of the optional `client_cert` object in a request head, or `''`.
+  #
+  # The server sends `client_cert: { subject, cn }` only for a verified client certificate, so an
+  # absent or malformed object reads as no certificate rather than as an error.
+  def self.client_cert_field(metadata, key)
+    cert = metadata['client_cert']
+    return '' unless cert.is_a?(Hash)
+
+    cert.fetch(key, '').to_s
+  end
+
   # One event on a WebSocket connection, as a Ruby handler sees it.
   #
   # A connection is **not** a process. The server owns the socket and parses RFC 6455 frames, so a
@@ -51,9 +62,16 @@ module Volucer
     # event of the connection: the handshake is the only request the client sends.
     attr_reader :remote_user
 
+    # The verified client certificate's subject DN, or `''` when the connection presented none.
+    # The same on every event of the connection, like `remote_user`.
+    attr_reader :client_cert_subject
+
+    # The verified client certificate's common name, or `''` when it has none.
+    attr_reader :client_cert_cn
+
     def initialize(
       calls:, site: '', connection: 0, uri: '/', event: MESSAGE, payload: +'', binary: false,
-      protocol: nil, headers: [], remote_user: ''
+      protocol: nil, headers: [], remote_user: '', client_cert_subject: '', client_cert_cn: ''
     )
       @calls = calls
       @site = site
@@ -65,6 +83,8 @@ module Volucer
       @protocol = protocol
       @headers = headers
       @remote_user = remote_user
+      @client_cert_subject = client_cert_subject
+      @client_cert_cn = client_cert_cn
     end
 
     # Build one from a request head, or `nil` when the request is not an event.
@@ -85,7 +105,9 @@ module Volucer
         binary: event['binary'] == true,
         protocol: self.header_value(metadata, 'sec-websocket-protocol'),
         headers: self.pairs(metadata['headers']),
-        remote_user: metadata.fetch('remote_user', '').to_s
+        remote_user: metadata.fetch('remote_user', '').to_s,
+        client_cert_subject: Volucer.client_cert_field(metadata, 'subject'),
+        client_cert_cn: Volucer.client_cert_field(metadata, 'cn')
       )
     end
 
@@ -231,10 +253,15 @@ module Volucer
     attr_reader :https
     # The user volucer's `basic_auth` admitted, or an empty string.
     attr_reader :remote_user
+    # The verified client certificate's subject DN, or an empty string.
+    attr_reader :client_cert_subject
+    # The verified client certificate's common name, or an empty string.
+    attr_reader :client_cert_cn
 
     def initialize(
       method: 'GET', uri: '/', protocol: 'HTTP/1.1', headers: [], remote_addr: '',
-      script_filename: '', https: false, body: +'', remote_user: ''
+      script_filename: '', https: false, body: +'', remote_user: '', client_cert_subject: '',
+      client_cert_cn: ''
     )
       @method = method
       @uri = uri
@@ -245,6 +272,8 @@ module Volucer
       @https = https
       @body = body
       @remote_user = remote_user
+      @client_cert_subject = client_cert_subject
+      @client_cert_cn = client_cert_cn
     end
 
     def https?

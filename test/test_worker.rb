@@ -561,6 +561,19 @@ class WebSocketTest < Minitest::Test
     assert_equal ['alice', ''], users
   end
 
+  def test_the_verified_client_certificate_reaches_the_block
+    channel = Channel.new.hello.websocket(
+      1, body: 'a'.b, head: { 'client_cert' => { 'subject' => 'CN=alice, O=Example', 'cn' => 'alice' } }
+    ).websocket(3, body: 'b'.b)
+    certs = []
+    run_event(channel) do |socket, _worker|
+      certs << [socket.client_cert_subject, socket.client_cert_cn]
+      nil
+    end
+
+    assert_equal [['CN=alice, O=Example', 'alice'], ['', '']], certs
+  end
+
   def test_a_close_is_answered_with_nothing
     # There is nowhere to send a reply: the connection is what it would travel on.
     channel = Channel.new.hello.websocket(1, kind: 'close')

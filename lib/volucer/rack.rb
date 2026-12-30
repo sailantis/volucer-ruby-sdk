@@ -91,6 +91,13 @@ module Volucer
         env['AUTH_TYPE'] = 'Basic'
       end
 
+      # The variable names nginx writes for a verified client certificate.
+      if !request.client_cert_subject.empty? || !request.client_cert_cn.empty?
+        env['SSL_CLIENT_VERIFY'] = 'SUCCESS'
+        env['SSL_CLIENT_S_DN'] = request.client_cert_subject
+        env['SSL_CLIENT_S_DN_CN'] = request.client_cert_cn unless request.client_cert_cn.empty?
+      end
+
       request.headers.each do |key, value|
         upper = key.upcase.tr('-', '_')
         case upper

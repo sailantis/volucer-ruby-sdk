@@ -59,6 +59,19 @@ class EnvironTest < Minitest::Test
     refute anonymous.key?('AUTH_TYPE')
   end
 
+  def test_a_verified_client_certificate_is_ssl_client
+    env = Volucer::Rack.env(
+      request(uri: '/', client_cert_subject: 'CN=alice, O=Example', client_cert_cn: 'alice')
+    )
+    assert_equal 'SUCCESS', env['SSL_CLIENT_VERIFY']
+    assert_equal 'CN=alice, O=Example', env['SSL_CLIENT_S_DN']
+    assert_equal 'alice', env['SSL_CLIENT_S_DN_CN']
+
+    anonymous = Volucer::Rack.env(request(uri: '/'))
+    refute anonymous.key?('SSL_CLIENT_VERIFY')
+    refute anonymous.key?('SSL_CLIENT_S_DN')
+  end
+
   def test_the_scheme_comes_from_the_frame_not_from_a_header
     # The child process has no socket, so this flag is the only evidence there is.
     secure = Volucer::Rack.env(request(uri: '/', https: true))

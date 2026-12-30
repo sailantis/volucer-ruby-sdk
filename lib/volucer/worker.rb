@@ -590,7 +590,9 @@ module Volucer
         script_filename: metadata.fetch('script_filename', '').to_s,
         https: metadata['https'] == true,
         body: body,
-        remote_user: metadata.fetch('remote_user', '').to_s
+        remote_user: metadata.fetch('remote_user', '').to_s,
+        client_cert_subject: Volucer.client_cert_field(metadata, 'subject'),
+        client_cert_cn: Volucer.client_cert_field(metadata, 'cn')
       )
 
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
