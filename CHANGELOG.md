@@ -13,6 +13,7 @@ as unreleased is not installed by anyone until the tag exists.
 
 - `Request#remote_user`, and `REMOTE_USER` and `AUTH_TYPE` in the Rack environment, for a request
   that volucer's `basic_auth` authenticated. A server without it sends nothing and nothing changes.
+- `WebSocket#remote_user`, the same name on every event of an authenticated connection.
 
 ### Changed
 

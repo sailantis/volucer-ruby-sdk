@@ -63,7 +63,7 @@ class Channel
   # The body is the *message* ? that is the whole translation ? so an event without one sends no BODY
   # frame.
   def websocket(id, connection: 7, kind: 'message', binary: false, body: ''.b, headers: [],
-                uri: '/ws?room=7')
+                uri: '/ws?room=7', head: {})
     write(
       Volucer::Frame.new(
         Volucer::MessageType::REQUEST, id,
@@ -72,7 +72,8 @@ class Channel
           'headers' => headers, 'remote_addr' => '',
           'body_len' => body.bytesize, 'script_filename' => '/ws',
           'https' => false,
-          'websocket' => { 'connection' => connection, 'kind' => kind, 'binary' => binary }
+          'websocket' => { 'connection' => connection, 'kind' => kind, 'binary' => binary },
+          **head
         )
       ).encode
     )
@@ -546,6 +547,18 @@ class WebSocketTest < Minitest::Test
     assert_equal Volucer::WebSocket::OPEN, socket.event
     assert_equal 'Bearer t', socket.header('authorization'), 'case-insensitively'
     assert_equal({ 'room' => '7', 'token' => 'abc' }, socket.query)
+  end
+
+  def test_the_authenticated_user_reaches_the_block
+    channel = Channel.new.hello.websocket(1, body: 'a'.b, head: { 'remote_user' => 'alice' })
+                     .websocket(3, body: 'b'.b)
+    users = []
+    run_event(channel) do |socket, _worker|
+      users << socket.remote_user
+      nil
+    end
+
+    assert_equal ['alice', ''], users
   end
 
   def test_a_close_is_answered_with_nothing

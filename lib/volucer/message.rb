@@ -47,9 +47,13 @@ module Volucer
 
     attr_reader :site, :connection, :uri, :event, :payload, :protocol, :headers
 
+    # The user the server's `basic_auth` admitted the handshake for, or `''`. The same on every
+    # event of the connection: the handshake is the only request the client sends.
+    attr_reader :remote_user
+
     def initialize(
       calls:, site: '', connection: 0, uri: '/', event: MESSAGE, payload: +'', binary: false,
-      protocol: nil, headers: []
+      protocol: nil, headers: [], remote_user: ''
     )
       @calls = calls
       @site = site
@@ -60,6 +64,7 @@ module Volucer
       @binary = binary
       @protocol = protocol
       @headers = headers
+      @remote_user = remote_user
     end
 
     # Build one from a request head, or `nil` when the request is not an event.
@@ -79,7 +84,8 @@ module Volucer
         payload: body,
         binary: event['binary'] == true,
         protocol: self.header_value(metadata, 'sec-websocket-protocol'),
-        headers: self.pairs(metadata['headers'])
+        headers: self.pairs(metadata['headers']),
+        remote_user: metadata.fetch('remote_user', '').to_s
       )
     end
 
