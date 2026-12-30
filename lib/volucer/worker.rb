@@ -589,7 +589,8 @@ module Volucer
         remote_addr: metadata.fetch('remote_addr', '').to_s,
         script_filename: metadata.fetch('script_filename', '').to_s,
         https: metadata['https'] == true,
-        body: body
+        body: body,
+        remote_user: metadata.fetch('remote_user', '').to_s
       )
 
       started = Process.clock_gettime(Process::CLOCK_MONOTONIC)

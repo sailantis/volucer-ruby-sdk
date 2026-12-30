@@ -49,6 +49,16 @@ class EnvironTest < Minitest::Test
     assert_equal false, env['rack.hijack?']
   end
 
+  def test_the_authenticated_user_is_remote_user
+    env = Volucer::Rack.env(request(uri: '/', remote_user: 'alice'))
+    assert_equal 'alice', env['REMOTE_USER']
+    assert_equal 'Basic', env['AUTH_TYPE']
+
+    anonymous = Volucer::Rack.env(request(uri: '/'))
+    refute anonymous.key?('REMOTE_USER')
+    refute anonymous.key?('AUTH_TYPE')
+  end
+
   def test_the_scheme_comes_from_the_frame_not_from_a_header
     # The child process has no socket, so this flag is the only evidence there is.
     secure = Volucer::Rack.env(request(uri: '/', https: true))

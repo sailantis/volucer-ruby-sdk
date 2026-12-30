@@ -85,6 +85,12 @@ module Volucer
       # Prefixing it keeps nothing from mistaking it for a CGI variable.
       env['volucer.script_filename'] = request.script_filename unless request.script_filename.empty?
 
+      # Present only when the server checked a password.
+      unless request.remote_user.empty?
+        env['REMOTE_USER'] = request.remote_user
+        env['AUTH_TYPE'] = 'Basic'
+      end
+
       request.headers.each do |key, value|
         upper = key.upcase.tr('-', '_')
         case upper

@@ -223,10 +223,12 @@ module Volucer
   class Request
     attr_reader :method, :uri, :protocol, :headers, :remote_addr, :script_filename, :body
     attr_reader :https
+    # The user volucer's `basic_auth` admitted, or an empty string.
+    attr_reader :remote_user
 
     def initialize(
       method: 'GET', uri: '/', protocol: 'HTTP/1.1', headers: [], remote_addr: '',
-      script_filename: '', https: false, body: +''
+      script_filename: '', https: false, body: +'', remote_user: ''
     )
       @method = method
       @uri = uri
@@ -236,6 +238,7 @@ module Volucer
       @script_filename = script_filename
       @https = https
       @body = body
+      @remote_user = remote_user
     end
 
     def https?

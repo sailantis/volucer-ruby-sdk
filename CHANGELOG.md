@@ -9,6 +9,11 @@ as unreleased is not installed by anyone until the tag exists.
 
 ## [Unreleased]
 
+### Added
+
+- `Request#remote_user`, and `REMOTE_USER` and `AUTH_TYPE` in the Rack environment, for a request
+  that volucer's `basic_auth` authenticated. A server without it sends nothing and nothing changes.
+
 ### Changed
 
 - **A response's headers are no longer converted twice.** `Rack.handler` normalised a Rack
